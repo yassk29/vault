@@ -15,8 +15,21 @@
     <h1>Card Vault</h1>
     <p id="lockSubtitle" class="muted">Loading…</p>
 
+    <div id="googleGateState" class="hidden">
+      <button type="button" id="googleSignInBtn" class="google-btn">
+        <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+          <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3c-1.6 4.7-6.1 8-11.3 8-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.1 8 3l5.7-5.7C34.9 6.1 29.8 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.7-.4-3.5z"/>
+          <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.5 15.9 18.9 13 24 13c3.1 0 5.8 1.1 8 3l5.7-5.7C34.9 6.1 29.8 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
+          <path fill="#4CAF50" d="M24 44c5.7 0 10.7-1.9 14.6-5.2l-6.7-5.7C29.7 34.9 27 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.6 39.6 16.2 44 24 44z"/>
+          <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.3-2.3 4.3-4.3 5.7h0l6.7 5.7C39.9 37.2 44 31.5 44 24c0-1.3-.1-2.7-.4-3.5z"/>
+        </svg>
+        Sign in with Google
+      </button>
+      <div id="googleGateError" class="form-error hidden"></div>
+    </div>
+
     <form id="setupForm" class="hidden" autocomplete="off">
-      <p class="muted small">Create a master passphrase. It encrypts everything below and never leaves this browser — if you forget it, your cards can't be recovered.</p>
+      <p class="muted small">Create a master passphrase for your vault. Choose carefully — it can't be reset.</p>
       <input type="password" id="setupPass1" placeholder="New master passphrase" required minlength="6" autocomplete="new-password" />
       <input type="password" id="setupPass2" placeholder="Confirm passphrase" required minlength="6" autocomplete="new-password" />
       <div id="setupError" class="form-error hidden"></div>
@@ -27,8 +40,6 @@
       <input type="password" id="unlockPass" placeholder="Master passphrase" required autocomplete="current-password" autofocus />
       <div id="unlockError" class="form-error hidden"></div>
       <button type="submit" class="btn btn-primary btn-block">Unlock</button>
-      <button type="button" id="restoreInsteadBtn" class="btn btn-ghost btn-block">Restore from backup file instead</button>
-      <button type="button" id="restoreDriveBtn" class="btn btn-ghost btn-block">Restore from Google Drive instead</button>
     </form>
   </div>
 </div>
@@ -40,17 +51,16 @@
     <div class="spacer"></div>
     <button id="exportBtn" class="btn btn-ghost" title="Export encrypted backup">Export</button>
     <button id="importBtn" class="btn btn-ghost" title="Import encrypted backup">Import</button>
-    <button id="driveConnectBtn" class="btn btn-ghost" title="Sign in with Google to sync across devices">Sign in with Google</button>
+    <span id="syncStatus" class="sync-status muted small"></span>
+    <button id="drivePullBtn" class="btn btn-ghost" title="Replace this vault with the latest from Google Drive — use this if you've edited the vault on another device and want those changes here">↻ Refresh from Drive</button>
     <div id="driveProfile" class="drive-profile hidden">
       <img id="driveAvatar" class="drive-avatar hidden" alt="" />
       <span id="driveName" class="drive-name"></span>
-      <button id="driveSignOutBtn" class="btn btn-ghost btn-small" title="Sign out of Google">Sign out</button>
     </div>
-    <button id="drivePushBtn" class="btn btn-ghost hidden" title="Upload your encrypted vault to Google Drive">Sync to Drive</button>
-    <button id="drivePullBtn" class="btn btn-ghost hidden" title="Replace this vault with what's stored in Google Drive">Pull from Drive</button>
     <button id="addCardBtn" class="btn btn-primary">+ Add card</button>
     <button id="changePassBtn" class="btn btn-ghost" title="Change master passphrase">Change passphrase</button>
-    <button id="lockBtn" class="btn btn-ghost" title="Lock vault">Lock</button>
+    <button id="lockBtn" class="btn btn-ghost" title="Lock vault (stays signed in to Google)">Lock</button>
+    <button id="signOutBtn" class="btn btn-ghost" title="Sign out of Google completely">Sign out</button>
   </header>
 
   <div class="subbar">
@@ -116,21 +126,13 @@
             <option value="Debit">Debit</option>
           </select>
         </label>
-        <label>Network
-          <select id="f_network">
-            <option value="Visa">Visa</option>
-            <option value="Mastercard">Mastercard</option>
-            <option value="RuPay">RuPay</option>
-            <option value="Amex">Amex</option>
-            <option value="Discover">Discover</option>
-            <option value="Other">Other</option>
-          </select>
-        </label>
         <label>Cardholder name
           <input type="text" id="f_holder" placeholder="As printed on card" />
         </label>
         <label class="span-2">Card number
           <input type="text" id="f_number" inputmode="numeric" placeholder="•••• •••• •••• ••••" maxlength="23" required />
+          <input type="hidden" id="f_network" value="" />
+          <div class="network-detect"><span id="networkBadge" class="network-badge-detect">Enter a card number</span></div>
         </label>
         <label>Expiry (MM/YY)
           <input type="text" id="f_expiry" inputmode="numeric" placeholder="MM/YY" maxlength="5" />
@@ -172,6 +174,24 @@
         <button type="submit" class="btn btn-primary">Save card</button>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- ============ EXPORT MODAL ============ -->
+<div id="exportModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Export backup</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted small">Choose what to include in the downloaded file.</p>
+      <div class="export-options">
+        <button type="button" class="btn btn-ghost btn-block" data-export-scope="cards">💳 Cards only</button>
+        <button type="button" class="btn btn-ghost btn-block" data-export-scope="documents">📄 Documents only</button>
+        <button type="button" class="btn btn-primary btn-block" data-export-scope="all">Everything (Cards + Documents)</button>
+      </div>
+    </div>
   </div>
 </div>
 

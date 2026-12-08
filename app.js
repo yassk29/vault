@@ -1,9 +1,13 @@
 "use strict";
 
 /* ======================================================================
-   Card Vault — a small local-only card manager.
-   Everything is encrypted with a passphrase-derived AES-GCM key and
-   stored in this browser's IndexedDB. Nothing is ever sent anywhere.
+   Card Vault — a small card manager backed by your own Google Drive.
+   Everything is encrypted with a passphrase-derived AES-GCM key. Google
+   sign-in decides *whose* vault this is (and gives it a stable home in a
+   hidden appDataFolder file reachable from any device); the passphrase is
+   the only thing that can ever decrypt it — Google never sees plaintext.
+   IndexedDB is kept as a local cache for speed/offline use and is synced
+   to Drive in the background after every change.
    ====================================================================== */
 
 const DB_NAME = "cardVaultDB";
@@ -160,19 +164,91 @@ let frontImageData = null;
 let backImageData = null;
 let revealed = false;
 
+// Set when a locally-existing vault (migrated, or just-restored from a file)
+// still needs its first push up to Drive once the user next unlocks it.
+let pendingInitialPush = false;
+
+/* ---------------------- Lock-screen state helpers ---------------------- */
+
+function showGoogleGate() {
+  lockScreen.classList.remove("hidden");
+  appEl.classList.add("hidden");
+  $("#googleGateState").classList.remove("hidden");
+  setupForm.classList.add("hidden");
+  unlockForm.classList.add("hidden");
+  lockSubtitle.textContent = "Sign in to open your vault.";
+}
+
+function showSetupForm() {
+  lockScreen.classList.remove("hidden");
+  $("#googleGateState").classList.add("hidden");
+  unlockForm.classList.add("hidden");
+  setupForm.classList.remove("hidden");
+  lockSubtitle.textContent = "First time here — let's set up your vault.";
+}
+
+function showUnlockForm(subtitle) {
+  lockScreen.classList.remove("hidden");
+  $("#googleGateState").classList.add("hidden");
+  setupForm.classList.add("hidden");
+  unlockForm.classList.remove("hidden");
+  $("#unlockPass").value = "";
+  lockSubtitle.textContent = subtitle || "Enter your master passphrase to unlock.";
+}
+
 /* ---------------------- Boot ---------------------- */
 
 (async function init() {
   db = await openDb();
-  const meta = await idbGet("meta", "config");
-  if (meta) {
-    lockSubtitle.textContent = "Enter your master passphrase to unlock.";
-    unlockForm.classList.remove("hidden");
-  } else {
-    lockSubtitle.textContent = "First time here — let's set up your vault.";
-    setupForm.classList.remove("hidden");
-  }
+  showGoogleGate();
 })();
+
+// Runs once right after a successful Google sign-in: figures out whether this
+// Google account already has a vault in Drive, already has one locally (a
+// pre-existing vault from before Drive sign-in was mandatory — "migrate"
+// case), or needs a brand new one, and routes to the right lock-screen form.
+async function afterGoogleSignIn() {
+  const localMeta = await idbGet("meta", "config");
+  let driveBackup = null;
+  let driveError = null;
+  try {
+    driveBackup = await driveDownload(driveAccessToken);
+  } catch (err) {
+    driveError = err;
+    console.warn("Couldn't check Google Drive for an existing vault", err);
+  }
+
+  if (driveBackup) {
+    if (!localMeta) {
+      // First time on this device/browser — pull the existing vault down so
+      // there's something local to unlock against.
+      await restoreFromBackupObject(driveBackup);
+      showUnlockForm("Pulled your vault from Google Drive. Enter your master passphrase to unlock.");
+    } else {
+      showUnlockForm();
+    }
+    return;
+  }
+
+  if (localMeta) {
+    // A vault already exists on this device but Drive has nothing yet —
+    // the pre-Drive-mandatory vault. Unlock it normally; the first
+    // successful unlock pushes it up so Drive becomes the source of truth.
+    pendingInitialPush = true;
+    showUnlockForm();
+    return;
+  }
+
+  if (driveError) {
+    showGoogleGate();
+    const errEl = $("#googleGateError");
+    errEl.textContent = "Couldn't reach Google Drive to check for an existing vault — check your connection and try again.";
+    errEl.classList.remove("hidden");
+    return;
+  }
+
+  showSetupForm();
+}
 
 /* ---------------------- Setup / Unlock ---------------------- */
 
@@ -205,6 +281,7 @@ setupForm.addEventListener("submit", async (e) => {
   documents = [];
   folders = [];
   showApp();
+  syncToDriveNow(); // first-ever push, so Drive has a copy from the start
 });
 
 unlockForm.addEventListener("submit", async (e) => {
@@ -225,25 +302,54 @@ unlockForm.addEventListener("submit", async (e) => {
     await loadDocuments();
     await loadFolders();
     showApp();
+    if (pendingInitialPush) {
+      pendingInitialPush = false;
+      syncToDriveNow();
+    }
   } catch (_err) {
     err.textContent = "Wrong passphrase. Try again.";
     err.classList.remove("hidden");
   }
 });
 
-$("#lockBtn").addEventListener("click", () => {
+// Re-locks the vault (clears the key + in-memory data from this tab) without
+// touching the Google session — used by both the manual Lock button and the
+// idle-timeout auto-lock below.
+function lockVault(message) {
+  stopIdleTimer();
   cryptoKey = null;
   cards = [];
   documents = [];
   folders = [];
   currentDocFolder = null;
-  $("#unlockPass").value = "";
   appEl.classList.add("hidden");
-  lockScreen.classList.remove("hidden");
-  setupForm.classList.add("hidden");
-  unlockForm.classList.remove("hidden");
-  lockSubtitle.textContent = "Enter your master passphrase to unlock.";
-});
+  showUnlockForm(message);
+}
+
+$("#lockBtn").addEventListener("click", () => lockVault());
+
+/* ---------------------- Idle auto-lock ---------------------- */
+
+const IDLE_LOCK_MS = 15 * 60 * 1000; // 15 minutes
+const IDLE_ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "scroll", "touchstart"];
+let idleTimer = null;
+
+function resetIdleTimer() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    lockVault("Locked after 15 minutes of inactivity — enter your master passphrase to continue.");
+  }, IDLE_LOCK_MS);
+}
+
+function startIdleTimer() {
+  resetIdleTimer();
+  IDLE_ACTIVITY_EVENTS.forEach((evt) => document.addEventListener(evt, resetIdleTimer));
+}
+
+function stopIdleTimer() {
+  clearTimeout(idleTimer);
+  IDLE_ACTIVITY_EVENTS.forEach((evt) => document.removeEventListener(evt, resetIdleTimer));
+}
 
 /* ---------------------- Change passphrase ---------------------- */
 
@@ -345,6 +451,7 @@ changePassForm.addEventListener("submit", async (e) => {
     cryptoKey = newKey;
     changePassModal.classList.add("hidden");
     toast("Master passphrase updated");
+    syncToDriveNow(); // push the newly re-encrypted vault right away
   } catch (err2) {
     console.error("Failed to change passphrase", err2);
     err.textContent = "Couldn't update the passphrase — nothing was changed. Try again.";
@@ -361,6 +468,7 @@ function showApp() {
   renderGrid();
   renderFolderBar();
   renderDocuments();
+  startIdleTimer();
 }
 
 /* ---------------------- Tab switching (Cards / Documents) ---------------------- */
@@ -525,7 +633,9 @@ function detectNetwork(digits) {
   if (/^4/.test(digits)) return "Visa";
   if (/^(5[1-5]|2[2-7])/.test(digits)) return "Mastercard";
   if (/^(34|37)/.test(digits)) return "Amex";
-  if (/^6(011|5|0[1-9]|81|82)/.test(digits)) return "RuPay";
+  // RuPay Global/Select cards are issued in the 3528-3589 range (shared with JCB
+  // via NPCI's international co-badging deal) but say "RuPay" on the card itself.
+  if (/^(35(2[89]|[3-8]\d)|6(011|5|0[1-9]|81|82))/.test(digits)) return "RuPay";
   if (/^6/.test(digits)) return "Discover";
   return null;
 }
@@ -633,7 +743,8 @@ function resetForm() {
   $("#expiryHint").className = "field-hint";
   $("#formError").classList.add("hidden");
   $("#formError").textContent = "";
-  $("#f_network").dataset.touched = "";
+  $("#f_network").value = "";
+  updateNetworkBadge("");
   updateLimitFieldVisibility();
 }
 
@@ -654,10 +765,12 @@ function openEditModal(id) {
   $("#f_bank").value = c.bank || "";
   $("#f_nickname").value = c.nickname || "";
   $("#f_type").value = c.type || "Credit";
-  $("#f_network").value = c.network || "Visa";
   $("#f_holder").value = c.holder || "";
-  $("#f_network").dataset.touched = "1"; // keep the stored network instead of re-guessing on edit
-  $("#f_number").value = groupDigits((c.number || "").replace(/\D/g, ""), c.network || "Visa");
+  const savedDigits = (c.number || "").replace(/\D/g, "");
+  const network = detectNetwork(savedDigits) || c.network || "Other";
+  $("#f_network").value = network;
+  updateNetworkBadge(network);
+  $("#f_number").value = groupDigits(savedDigits, network);
   $("#f_expiry").value = c.expiry || "";
   $("#f_cvv").value = c.cvv || "";
   $("#f_limit").value = c.creditLimit || "";
@@ -688,19 +801,28 @@ document.querySelectorAll("[data-close]").forEach((btn) => {
   });
 });
 
-// auto-detect network from first digits (editable — user can still override),
-// then format into groups (Amex: 4-6-5, others: 4-4-4-4).
+// The network is fully auto-detected from the card number's prefix (standard
+// public BIN-range rules — Visa/Mastercard/Amex/RuPay/Discover — no lookup
+// service involved) and shown as a badge instead of a manual picker.
+function updateNetworkBadge(network) {
+  const badge = $("#networkBadge");
+  if (!network) {
+    badge.textContent = "Enter a card number";
+    badge.classList.remove("detected");
+    return;
+  }
+  badge.textContent = network === "Other" ? "Network not recognized" : network;
+  badge.classList.toggle("detected", network !== "Other");
+}
+
+// Detect network from the digits, then format into groups (Amex: 4-6-5,
+// others: 4-4-4-4).
 $("#f_number").addEventListener("input", (e) => {
   const digits = e.target.value.replace(/\D/g, "");
-  const guess = detectNetwork(digits);
-  if (guess && !$("#f_network").dataset.touched) {
-    $("#f_network").value = guess;
-  }
+  const network = digits.length >= 2 ? detectNetwork(digits) || "Other" : "";
+  $("#f_network").value = network;
+  updateNetworkBadge(network);
   formatNumberInputLive(e.target);
-});
-$("#f_network").addEventListener("change", () => {
-  $("#f_network").dataset.touched = "1";
-  formatNumberInputLive($("#f_number"));
 });
 
 $("#f_expiry").addEventListener("input", (e) => {
@@ -895,6 +1017,7 @@ cardForm.addEventListener("submit", async (e) => {
     editModal.classList.add("hidden");
     renderGrid();
     toast(editingId ? "Card updated" : "Card added");
+    queueDriveSync();
   } catch (err) {
     console.error("Failed to save card", err);
     formError.textContent = "Couldn't save the card — " + (err && err.message ? err.message : "something went wrong") + ". Please try again.";
@@ -994,6 +1117,7 @@ $("#deleteCardBtn").addEventListener("click", async () => {
   viewModal.classList.add("hidden");
   renderGrid();
   toast("Card deleted");
+  queueDriveSync();
 });
 
 document.querySelectorAll(".scan-image").forEach((img) => {
@@ -1119,6 +1243,7 @@ async function deleteFolder(id) {
   renderFolderBar();
   renderDocuments();
   toast("Folder deleted");
+  queueDriveSync();
 }
 
 $("#docsFolderBar").addEventListener("click", (e) => {
@@ -1145,6 +1270,7 @@ $("#newFolderBtn").addEventListener("click", async () => {
     renderFolderBar();
     renderDocuments();
     toast("Folder created");
+    queueDriveSync();
   } catch (err) {
     console.error("Failed to create folder", err);
     toast("Couldn't create that folder — try again.");
@@ -1228,6 +1354,7 @@ $("#docFileInput").addEventListener("change", async () => {
     renderFolderBar();
     renderDocuments();
     toast("Document uploaded");
+    queueDriveSync();
   } catch (err) {
     console.error("Failed to upload document", err);
     toast("Couldn't upload that file — " + (err && err.message ? err.message : "something went wrong") + ".");
@@ -1246,6 +1373,7 @@ $("#docsGrid").addEventListener("change", async (e) => {
     await idbPut("documents", { id, ...encrypted });
     renderFolderBar();
     renderDocuments();
+    queueDriveSync();
   } catch (err) {
     console.error("Failed to move document", err);
     toast("Couldn't move that document — try again.");
@@ -1300,6 +1428,7 @@ $("#docsGrid").addEventListener("click", async (e) => {
     renderFolderBar();
     renderDocuments();
     toast("Document deleted");
+    queueDriveSync();
   }
 });
 
@@ -1321,8 +1450,12 @@ async function buildBackupObject() {
   };
 }
 
+// A full export has `meta` (so it can restore an entire vault from scratch);
+// a scoped export (cards-only / documents-only) doesn't — that's exactly
+// the signal import uses to tell the two apart automatically.
 function isValidBackupObject(backup) {
-  return !!backup && !!backup.meta && Array.isArray(backup.cards);
+  return !!backup && typeof backup === "object" &&
+    (Array.isArray(backup.cards) || Array.isArray(backup.documents) || Array.isArray(backup.folders));
 }
 
 async function restoreFromBackupObject(backup) {
@@ -1352,23 +1485,96 @@ async function restoreFromBackupObject(backup) {
   folders = [];
   currentDocFolder = null;
   appEl.classList.add("hidden");
-  lockScreen.classList.remove("hidden");
-  setupForm.classList.add("hidden");
-  unlockForm.classList.remove("hidden");
-  lockSubtitle.textContent = "Backup restored. Enter its master passphrase to unlock.";
+  showUnlockForm("Backup restored. Enter its master passphrase to unlock.");
   toast("Backup restored — please unlock");
 }
 
-$("#exportBtn").addEventListener("click", async () => {
-  const backup = await buildBackupObject();
+// Adds a scoped export's records (cards-only / documents-only) into the
+// vault that's already open, instead of replacing anything — the records
+// are still ciphertext under the SAME passphrase-derived key, so this only
+// works for a file exported from this very vault.
+async function mergeImportBackup(backup) {
+  const sample = (backup.cards && backup.cards[0]) || (backup.documents && backup.documents[0]) || (backup.folders && backup.folders[0]);
+  if (sample) {
+    try {
+      await decryptObj(cryptoKey, sample);
+    } catch {
+      throw new Error("This file belongs to a different vault (passphrase doesn't match) — it can't be imported here.");
+    }
+  }
+
+  const addedCards = (backup.cards || []).length;
+  const addedDocs = (backup.documents || []).length;
+  const addedFolders = (backup.folders || []).length;
+
+  for (const rec of backup.cards || []) {
+    await idbPut("cards", rec);
+  }
+  for (const rec of backup.folders || []) {
+    await idbPut("folders", rec);
+  }
+  for (const rec of backup.documents || []) {
+    await idbPut("documents", rec);
+  }
+
+  if (backup.cards) {
+    await loadCards();
+    renderGrid();
+  }
+  if (backup.documents || backup.folders) {
+    await loadFolders();
+    await loadDocuments();
+    renderFolderBar();
+    renderDocuments();
+  }
+
+  return { addedCards, addedDocs, addedFolders };
+}
+
+function describeMergeResult({ addedCards, addedDocs, addedFolders }) {
+  const parts = [];
+  if (addedCards) parts.push(`${addedCards} card${addedCards === 1 ? "" : "s"}`);
+  if (addedFolders) parts.push(`${addedFolders} folder${addedFolders === 1 ? "" : "s"}`);
+  if (addedDocs) parts.push(`${addedDocs} document${addedDocs === 1 ? "" : "s"}`);
+  return parts.length ? `Imported ${parts.join(", ")}` : "Nothing to import — that file was empty.";
+}
+
+$("#exportBtn").addEventListener("click", () => {
+  $("#exportModal").classList.remove("hidden");
+});
+
+$("#exportModal").addEventListener("click", async (e) => {
+  const scope = e.target.dataset.exportScope;
+  if (!scope) return;
+
+  let backup;
+  let suffix;
+  if (scope === "cards") {
+    backup = { app: "card-vault", version: 1, exportedAt: new Date().toISOString(), cards: await idbGetAll("cards") };
+    suffix = "cards";
+  } else if (scope === "documents") {
+    backup = {
+      app: "card-vault",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      documents: await idbGetAll("documents"),
+      folders: await idbGetAll("folders"),
+    };
+    suffix = "documents";
+  } else {
+    backup = await buildBackupObject();
+    suffix = "full";
+  }
+
   const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   const stamp = new Date().toISOString().slice(0, 10);
   a.href = url;
-  a.download = `card-vault-backup-${stamp}.json`;
+  a.download = `card-vault-backup-${suffix}-${stamp}.json`;
   a.click();
   URL.revokeObjectURL(url);
+  $("#exportModal").classList.add("hidden");
   toast("Encrypted backup downloaded");
 });
 
@@ -1391,15 +1597,29 @@ $("#importFile").addEventListener("change", async () => {
     $("#importFile").value = "";
     return;
   }
-  if (!confirm("Importing will REPLACE everything currently in this vault with the backup's contents. Continue?")) {
-    $("#importFile").value = "";
-    return;
+
+  if (backup.meta) {
+    // A full-vault export — replace everything and unlock again.
+    if (!confirm("Importing will REPLACE everything currently in this vault with the backup's contents. Continue?")) {
+      $("#importFile").value = "";
+      return;
+    }
+    pendingInitialPush = true; // push the imported data up to Drive once unlocked
+    await restoreFromBackupObject(backup);
+  } else {
+    // A scoped export (cards-only / documents-only) — merge into the vault
+    // that's already open; no need to lock/unlock again.
+    try {
+      const result = await mergeImportBackup(backup);
+      queueDriveSync();
+      toast(describeMergeResult(result));
+    } catch (err) {
+      console.error("Failed to import backup", err);
+      alert(err.message || "Couldn't import that file.");
+    }
   }
-  await restoreFromBackupObject(backup);
   $("#importFile").value = "";
 });
-
-$("#restoreInsteadBtn").addEventListener("click", () => $("#importFile").click());
 
 /* ---------------------- Google Drive sync ---------------------- */
 
@@ -1474,7 +1694,7 @@ async function ensureGoogleSignedIn() {
       console.warn("Could not fetch Google profile", err);
     }
   }
-  setDriveConnectedUi(true);
+  renderGoogleProfileUi();
   return token;
 }
 
@@ -1486,7 +1706,7 @@ async function driveApiFetch(url, options, token) {
   if (res.status === 401) {
     // token expired/revoked — drop it so the next action re-prompts
     driveAccessToken = null;
-    throw new Error("Your Google Drive session expired — click Connect again.");
+    throw new Error("Your Google session expired — click \"↻ Refresh\" (or the sync status) to sign in again.");
   }
   if (!res.ok) {
     throw new Error(`Google Drive request failed (${res.status})`);
@@ -1535,21 +1755,17 @@ async function driveDownload(token) {
   return res.json();
 }
 
-function setDriveConnectedUi(connected) {
-  $("#driveConnectBtn").classList.toggle("hidden", connected);
-  $("#drivePushBtn").classList.toggle("hidden", !connected);
-  $("#drivePullBtn").classList.toggle("hidden", !connected);
-  $("#driveProfile").classList.toggle("hidden", !connected);
-  if (connected && googleProfile) {
-    const name = googleProfile.given_name || googleProfile.name || googleProfile.email || "Signed in";
-    $("#driveName").textContent = name;
-    $("#driveName").title = googleProfile.email || "";
-    if (googleProfile.picture) {
-      $("#driveAvatar").src = googleProfile.picture;
-      $("#driveAvatar").classList.remove("hidden");
-    } else {
-      $("#driveAvatar").classList.add("hidden");
-    }
+function renderGoogleProfileUi() {
+  if (!googleProfile) return;
+  $("#driveProfile").classList.remove("hidden");
+  const name = googleProfile.given_name || googleProfile.name || googleProfile.email || "Signed in";
+  $("#driveName").textContent = name;
+  $("#driveName").title = googleProfile.email || "";
+  if (googleProfile.picture) {
+    $("#driveAvatar").src = googleProfile.picture;
+    $("#driveAvatar").classList.remove("hidden");
+  } else {
+    $("#driveAvatar").classList.add("hidden");
   }
 }
 
@@ -1558,52 +1774,69 @@ function setDriveConnectedUi(connected) {
 // clicking again because nothing seemed to happen the first time.
 async function withButtonBusy(btn, busyLabel, fn) {
   if (btn.disabled) return; // already running — ignore the repeat click
-  const original = btn.textContent;
+  // innerHTML (not textContent) so a button with an icon/SVG child — like the
+  // Google logo — gets it back afterwards instead of losing it to the
+  // busy-label text node that replaced it.
+  const original = btn.innerHTML;
   btn.disabled = true;
   btn.textContent = busyLabel;
   try {
     return await fn();
   } finally {
     btn.disabled = false;
-    btn.textContent = original;
+    btn.innerHTML = original;
   }
 }
 
-$("#driveConnectBtn").addEventListener("click", (e) =>
-  withButtonBusy(e.currentTarget, "Connecting…", async () => {
+// The mandatory sign-in gate on the lock screen.
+$("#googleSignInBtn").addEventListener("click", (e) =>
+  withButtonBusy(e.currentTarget, "Signing in…", async () => {
+    const errEl = $("#googleGateError");
+    errEl.classList.add("hidden");
     try {
       await ensureGoogleSignedIn();
-      toast(googleProfile ? `Signed in as ${googleProfile.name || googleProfile.email}` : "Connected to Google Drive");
+      await afterGoogleSignIn();
     } catch (err) {
       console.error("Google sign-in failed", err);
-      toast(err.message || "Couldn't sign in with Google.");
+      errEl.textContent = err.message || "Couldn't sign in with Google.";
+      errEl.classList.remove("hidden");
     }
   })
 );
 
-$("#driveSignOutBtn").addEventListener("click", () => {
-  if (driveAccessToken && window.google && window.google.accounts && window.google.accounts.oauth2) {
-    google.accounts.oauth2.revoke(driveAccessToken, () => {});
-  }
+// Full sign-out: revokes the Drive token, drops the profile, re-locks the
+// vault, and sends the user back to the sign-in gate (unlike the plain
+// "Lock" button, which keeps the Google session and only re-locks).
+$("#signOutBtn").addEventListener("click", () => {
+  // Revoking the token with Google is best-effort cleanup, not a condition for
+  // signing out locally — do every visible/state change first so a problem
+  // reaching Google (network, an already-expired token, etc.) can never make
+  // the button look like it did nothing.
+  const tokenToRevoke = driveAccessToken;
+  stopIdleTimer();
   driveAccessToken = null;
   googleProfile = null;
-  setDriveConnectedUi(false);
+  driveNeedsReconnect = false;
+  cryptoKey = null;
+  cards = [];
+  documents = [];
+  folders = [];
+  currentDocFolder = null;
+  appEl.classList.add("hidden");
+  showGoogleGate();
   toast("Signed out of Google");
-});
 
-$("#drivePushBtn").addEventListener("click", (e) =>
-  withButtonBusy(e.currentTarget, "Syncing…", async () => {
-    try {
-      const token = await ensureGoogleSignedIn();
-      const backup = await buildBackupObject();
-      await driveUpload(token, backup);
-      toast("Synced to Google Drive");
-    } catch (err) {
-      console.error("Drive sync failed", err);
-      toast(err.message || "Sync to Google Drive failed.");
+  try {
+    if (tokenToRevoke && window.google && window.google.accounts && window.google.accounts.oauth2) {
+      google.accounts.oauth2.revoke(tokenToRevoke, () => {});
     }
-  })
-);
+  } catch (err) {
+    // swallow-reason: sign-out already completed locally above; Google's own
+    // token revocation is a courtesy cleanup step with nothing for the user
+    // to act on if it fails (the token is already discarded from this app).
+    console.warn("Couldn't revoke the Google token (already signed out locally)", err);
+  }
+});
 
 async function pullFromDrive(triggerBtn) {
   if (!confirm("This will REPLACE everything currently in this vault with what's stored in Google Drive. Continue?")) {
@@ -1614,9 +1847,10 @@ async function pullFromDrive(triggerBtn) {
       const token = await ensureGoogleSignedIn();
       const backup = await driveDownload(token);
       if (!backup) {
-        toast("No backup found in Google Drive yet — use \"Sync to Drive\" on another device first.");
+        toast("No backup found in Google Drive yet.");
         return;
       }
+      pendingInitialPush = false; // this data came from Drive — no need to echo it straight back
       await restoreFromBackupObject(backup);
     } catch (err) {
       console.error("Drive restore failed", err);
@@ -1626,7 +1860,49 @@ async function pullFromDrive(triggerBtn) {
 }
 
 $("#drivePullBtn").addEventListener("click", (e) => pullFromDrive(e.currentTarget));
-$("#restoreDriveBtn").addEventListener("click", (e) => pullFromDrive(e.currentTarget));
+
+/* ---------------------- Background auto-sync to Drive ---------------------- */
+
+const SYNC_DEBOUNCE_MS = 1500;
+let syncDebounceTimer = null;
+let driveNeedsReconnect = false;
+
+function setSyncStatus(text) {
+  const el = $("#syncStatus");
+  if (el) el.textContent = text;
+}
+
+async function syncToDriveNow() {
+  try {
+    setSyncStatus("Saving to Drive…");
+    const token = await ensureGoogleSignedIn();
+    const backup = await buildBackupObject();
+    await driveUpload(token, backup);
+    driveNeedsReconnect = false;
+    setSyncStatus("Synced");
+  } catch (err) {
+    console.error("Background Drive sync failed", err);
+    driveNeedsReconnect = true;
+    setSyncStatus("Sync paused — click to reconnect");
+  }
+}
+
+// Debounced so a burst of edits (e.g. typing in a field that autosaves, or
+// deleting several documents in a row) doesn't fire a Drive upload per
+// keystroke — only once things settle for a moment.
+function queueDriveSync() {
+  clearTimeout(syncDebounceTimer);
+  syncDebounceTimer = setTimeout(syncToDriveNow, SYNC_DEBOUNCE_MS);
+}
+
+// A background sync can fail silently (e.g. the Drive token expired while
+// the tab was idle) because re-requesting one needs a user gesture — this
+// gives that gesture a place to land instead of leaving sync stuck.
+$("#syncStatus").addEventListener("click", () => {
+  if (driveNeedsReconnect) {
+    syncToDriveNow();
+  }
+});
 
 /* ---------------------- Toast ---------------------- */
 
