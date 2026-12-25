@@ -1,7 +1,7 @@
 "use strict";
 
 /* ======================================================================
-   Card Vault — a small card manager backed by your own Google Drive.
+   Vault — a small card manager backed by your own Google Drive.
    Everything is encrypted with a passphrase-derived AES-GCM key. Google
    sign-in decides *whose* vault this is (and gives it a stable home in a
    hidden appDataFolder file reachable from any device); the passphrase is
@@ -1440,7 +1440,7 @@ async function buildBackupObject() {
   const documentRecords = await idbGetAll("documents");
   const folderRecords = await idbGetAll("folders");
   return {
-    app: "card-vault",
+    app: "vault",
     version: 1,
     exportedAt: new Date().toISOString(),
     meta,
@@ -1460,7 +1460,7 @@ function isValidBackupObject(backup) {
 
 async function restoreFromBackupObject(backup) {
   if (!isValidBackupObject(backup)) {
-    throw new Error("That doesn't look like a Card Vault backup.");
+    throw new Error("That doesn't look like a Vault backup.");
   }
   await idbClear("meta");
   await idbClear("cards");
@@ -1550,11 +1550,11 @@ $("#exportModal").addEventListener("click", async (e) => {
   let backup;
   let suffix;
   if (scope === "cards") {
-    backup = { app: "card-vault", version: 1, exportedAt: new Date().toISOString(), cards: await idbGetAll("cards") };
+    backup = { app: "vault", version: 1, exportedAt: new Date().toISOString(), cards: await idbGetAll("cards") };
     suffix = "cards";
   } else if (scope === "documents") {
     backup = {
-      app: "card-vault",
+      app: "vault",
       version: 1,
       exportedAt: new Date().toISOString(),
       documents: await idbGetAll("documents"),
@@ -1571,7 +1571,7 @@ $("#exportModal").addEventListener("click", async (e) => {
   const a = document.createElement("a");
   const stamp = new Date().toISOString().slice(0, 10);
   a.href = url;
-  a.download = `card-vault-backup-${suffix}-${stamp}.json`;
+  a.download = `vault-backup-${suffix}-${stamp}.json`;
   a.click();
   URL.revokeObjectURL(url);
   $("#exportModal").classList.add("hidden");
@@ -1593,7 +1593,7 @@ $("#importFile").addEventListener("change", async () => {
     return;
   }
   if (!isValidBackupObject(backup)) {
-    alert("That doesn't look like a Card Vault backup file.");
+    alert("That doesn't look like a Vault backup file.");
     $("#importFile").value = "";
     return;
   }

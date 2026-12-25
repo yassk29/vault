@@ -1,4 +1,4 @@
-# Card Vault
+# Vault
 
 A small web app for keeping track of your credit/debit cards from different
 banks — so you stop digging through a drawer or a dozen banking apps when you
@@ -89,7 +89,7 @@ Just open `index.html` in your browser — double-click it, or serve it
 locally:
 
 ```bash
-cd ~/Documents/card-vault
+cd ~/Documents/vault
 python3 -m http.server 2900
 ```
 
@@ -116,7 +116,7 @@ Then visit `http://localhost:2900`.
    downloads the file and opens a WhatsApp chat so you can attach it
    yourself — browsers don't let a page hand a file to WhatsApp directly.
 5. **Back up:** "Export" asks what to include — Cards only, Documents only,
-   or Everything — and downloads an encrypted `card-vault-backup-*.json` file
+   or Everything — and downloads an encrypted `vault-backup-*.json` file
    (still needs your passphrase to read). "Import" auto-detects which kind
    of file you picked: a Cards-only or Documents-only file is merged into
    the vault that's already open (no re-unlock needed), while an Everything
@@ -135,8 +135,8 @@ Then visit `http://localhost:2900`.
 The repo is already initialized locally. To push it:
 
 ```bash
-cd ~/Documents/card-vault
-gh repo create card-vault --private --source=. --remote=origin --push
+cd ~/Documents/vault
+gh repo create vault --private --source=. --remote=origin --push
 ```
 
 (Drop `--private` if you want it public — remember, the code itself has no
@@ -145,7 +145,7 @@ personal utility repo.) If you don't have the `gh` CLI, create an empty repo
 on github.com instead and run:
 
 ```bash
-git remote add origin git@github.com:<your-username>/card-vault.git
+git remote add origin git@github.com:<your-username>/vault.git
 git branch -M main
 git push -u origin main
 ```
