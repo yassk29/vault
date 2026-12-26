@@ -11,7 +11,7 @@
    ====================================================================== */
 
 const DB_NAME = "cardVaultDB";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const VERIFIER_PLAINTEXT = "card-vault-ok";
 
 let db = null;
@@ -19,6 +19,7 @@ let cryptoKey = null; // CryptoKey, held only in memory while unlocked
 let cards = []; // decrypted in-memory list: {id, iv, ...fields}
 let documents = []; // decrypted in-memory list: {id, name, mimeType, size, dataUrl, addedAt, folderId}
 let folders = []; // decrypted in-memory list: {id, name}
+let credentials = []; // decrypted in-memory list: {id, name, username, password, website, notes}
 let currentDocFolder = null; // null = "All documents"
 
 /* ---------------------- IndexedDB helpers ---------------------- */
@@ -39,6 +40,9 @@ function openDb() {
       }
       if (!d.objectStoreNames.contains("folders")) {
         d.createObjectStore("folders", { keyPath: "id" });
+      }
+      if (!d.objectStoreNames.contains("credentials")) {
+        d.createObjectStore("credentials", { keyPath: "id" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -164,6 +168,31 @@ let frontImageData = null;
 let backImageData = null;
 let revealed = false;
 
+/* ---------------------- Passphrase/password show-hide toggle ---------------------- */
+
+// One delegated listener handles every eye-toggle button (setup, unlock,
+// change-passphrase, credential password) — the HTML just needs
+// data-eye-toggle="<input id>" on a button next to the password field.
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-eye-toggle]");
+  if (!btn) return;
+  const input = document.getElementById(btn.dataset.eyeToggle);
+  if (!input) return;
+  const show = input.type === "password";
+  input.type = show ? "text" : "password";
+  btn.textContent = show ? "🙈" : "👁";
+});
+
+// Forms get reused across sessions (unlock screen shows again after every
+// lock) — reset visibility to hidden each time a form is (re)shown so a
+// passphrase revealed once doesn't stay in plaintext on screen later.
+function resetPasswordToggle(inputId) {
+  const input = document.getElementById(inputId);
+  const btn = document.querySelector(`[data-eye-toggle="${inputId}"]`);
+  if (input) input.type = "password";
+  if (btn) btn.textContent = "👁";
+}
+
 // Set when a locally-existing vault (migrated, or just-restored from a file)
 // still needs its first push up to Drive once the user next unlocks it.
 let pendingInitialPush = false;
@@ -185,6 +214,8 @@ function showSetupForm() {
   unlockForm.classList.add("hidden");
   setupForm.classList.remove("hidden");
   lockSubtitle.textContent = "First time here — let's set up your vault.";
+  resetPasswordToggle("setupPass1");
+  resetPasswordToggle("setupPass2");
 }
 
 function showUnlockForm(subtitle) {
@@ -193,6 +224,7 @@ function showUnlockForm(subtitle) {
   setupForm.classList.add("hidden");
   unlockForm.classList.remove("hidden");
   $("#unlockPass").value = "";
+  resetPasswordToggle("unlockPass");
   lockSubtitle.textContent = subtitle || "Enter your master passphrase to unlock.";
 }
 
@@ -281,6 +313,7 @@ setupForm.addEventListener("submit", async (e) => {
   cards = [];
   documents = [];
   folders = [];
+  credentials = [];
   showApp();
   syncToDriveNow(); // first-ever push, so Drive has a copy from the start
 });
@@ -302,6 +335,7 @@ unlockForm.addEventListener("submit", async (e) => {
     await loadCards();
     await loadDocuments();
     await loadFolders();
+    await loadCredentials();
     showApp();
     if (pendingInitialPush) {
       pendingInitialPush = false;
@@ -323,6 +357,7 @@ function lockVault(message) {
   cards = [];
   documents = [];
   folders = [];
+  credentials = [];
   currentDocFolder = null;
   appEl.classList.add("hidden");
   showUnlockForm(message);
@@ -405,7 +440,11 @@ const changePassModal = $("#changePassModal");
 const changePassForm = $("#changePassForm");
 
 $("#changePassBtn").addEventListener("click", () => {
+  settingsModal.classList.add("hidden"); // opened from within Settings — swap it out instead of stacking on top
   changePassForm.reset();
+  resetPasswordToggle("cp_current");
+  resetPasswordToggle("cp_new1");
+  resetPasswordToggle("cp_new2");
   $("#changePassError").classList.add("hidden");
   changePassModal.classList.remove("hidden");
 });
@@ -457,12 +496,12 @@ changePassForm.addEventListener("submit", async (e) => {
     const newKey = await deriveKey(next1, newSaltB64);
     const newVerifier = await encryptObj(newKey, { check: VERIFIER_PLAINTEXT });
 
-    // We already hold every card's, document's, and folder's plaintext in
-    // memory — re-encrypt each under the new key rather than decrypting from
-    // disk again. Do all the (fast, parallel) crypto work before touching
-    // IndexedDB, so there's no window where some records are re-keyed and
-    // others aren't.
-    const [reEncryptedCards, reEncryptedDocs, reEncryptedFolders] = await Promise.all([
+    // We already hold every card's, document's, folder's, and credential's
+    // plaintext in memory — re-encrypt each under the new key rather than
+    // decrypting from disk again. Do all the (fast, parallel) crypto work
+    // before touching IndexedDB, so there's no window where some records
+    // are re-keyed and others aren't.
+    const [reEncryptedCards, reEncryptedDocs, reEncryptedFolders, reEncryptedCreds] = await Promise.all([
       Promise.all(
         cards.map(async (c) => {
           const { id, ...fields } = c;
@@ -484,6 +523,13 @@ changePassForm.addEventListener("submit", async (e) => {
           return { id, ...encrypted };
         })
       ),
+      Promise.all(
+        credentials.map(async (c) => {
+          const { id, ...fields } = c;
+          const encrypted = await encryptObj(newKey, fields);
+          return { id, ...encrypted };
+        })
+      ),
     ]);
     for (const rec of reEncryptedCards) {
       await idbPut("cards", rec);
@@ -493,6 +539,9 @@ changePassForm.addEventListener("submit", async (e) => {
     }
     for (const rec of reEncryptedFolders) {
       await idbPut("folders", rec);
+    }
+    for (const rec of reEncryptedCreds) {
+      await idbPut("credentials", rec);
     }
     await idbPut("meta", { id: "config", salt: newSaltB64, verifier: newVerifier });
 
@@ -516,26 +565,34 @@ function showApp() {
   renderGrid();
   renderFolderBar();
   renderDocuments();
+  renderCredentials();
   startIdleTimer();
   startAutoPull();
 }
 
-/* ---------------------- Tab switching (Cards / Documents) ---------------------- */
+/* ---------------------- Tab switching (Cards / Documents / Credentials) ---------------------- */
 
 function switchTab(which) {
   const isCards = which === "cards";
+  const isDocs = which === "docs";
+  const isCreds = which === "creds";
   $("#tabCardsBtn").classList.toggle("active", isCards);
-  $("#tabDocsBtn").classList.toggle("active", !isCards);
+  $("#tabDocsBtn").classList.toggle("active", isDocs);
+  $("#tabCredsBtn").classList.toggle("active", isCreds);
   $("#cardsSection").classList.toggle("hidden", !isCards);
-  $("#documentsSection").classList.toggle("hidden", isCards);
+  $("#documentsSection").classList.toggle("hidden", !isDocs);
+  $("#credentialsSection").classList.toggle("hidden", !isCreds);
   $("#searchInput").classList.toggle("hidden", !isCards);
-  $("#docSearchInput").classList.toggle("hidden", isCards);
+  $("#docSearchInput").classList.toggle("hidden", !isDocs);
+  $("#credSearchInput").classList.toggle("hidden", !isCreds);
   $("#addCardBtn").classList.toggle("hidden", !isCards);
-  $("#newFolderBtn").classList.toggle("hidden", isCards);
-  $("#uploadDocBtn").classList.toggle("hidden", isCards);
+  $("#newFolderBtn").classList.toggle("hidden", !isDocs);
+  $("#uploadDocBtn").classList.toggle("hidden", !isDocs);
+  $("#addCredBtn").classList.toggle("hidden", !isCreds);
 }
 $("#tabCardsBtn").addEventListener("click", () => switchTab("cards"));
 $("#tabDocsBtn").addEventListener("click", () => switchTab("docs"));
+$("#tabCredsBtn").addEventListener("click", () => switchTab("creds"));
 
 /* ---------------------- Load / render cards ---------------------- */
 
@@ -579,6 +636,20 @@ async function loadFolders() {
     }
   }
   folders.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+}
+
+async function loadCredentials() {
+  const records = await idbGetAll("credentials");
+  credentials = [];
+  for (const rec of records) {
+    try {
+      const decrypted = await decryptObj(cryptoKey, rec);
+      credentials.push({ id: rec.id, ...decrypted });
+    } catch (e) {
+      console.error("Failed to decrypt credential", rec.id, e);
+    }
+  }
+  credentials.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
 }
 
 // Gradient per bank name, so the same bank always renders the same color
@@ -1592,6 +1663,232 @@ $("#docsGrid").addEventListener("click", async (e) => {
   }
 });
 
+/* ---------------------- Credentials ---------------------- */
+
+function credIcon(name, website) {
+  const str = `${name || ""} ${website || ""}`.toLowerCase();
+  if (/wi-?fi|wifi|router/.test(str)) return "📶";
+  if (/bank|netbanking/.test(str)) return "🏦";
+  if (/aws|azure|gcp|cloud|server|hosting/.test(str)) return "☁️";
+  if (/mail|gmail|outlook/.test(str)) return "📧";
+  return "🔑";
+}
+
+function renderCredentials() {
+  const grid = $("#credsGrid");
+  const empty = $("#credsEmptyState");
+  const emptyTitle = $("#credsEmptyTitle");
+  grid.innerHTML = "";
+
+  const q = $("#credSearchInput").value.trim().toLowerCase();
+  const filtered = credentials.filter((c) => {
+    if (!q) return true;
+    return [c.name, c.username, c.website].filter(Boolean).some((f) => f.toLowerCase().includes(q));
+  });
+
+  if (filtered.length === 0) {
+    emptyTitle.textContent = credentials.length === 0 ? "No credentials yet" : "No credentials match your search";
+    empty.classList.remove("hidden");
+    grid.classList.add("hidden");
+    return;
+  }
+  empty.classList.add("hidden");
+  grid.classList.remove("hidden");
+
+  for (const c of filtered) {
+    const tile = document.createElement("div");
+    tile.className = "cred-tile";
+    tile.innerHTML = `
+      <div class="cred-tile-top">
+        <div class="cred-icon">${credIcon(c.name, c.website)}</div>
+        <div class="cred-info">
+          <div class="cred-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name || "Unnamed")}</div>
+          ${c.username ? `<div class="cred-username" title="${escapeHtml(c.username)}">${escapeHtml(c.username)}</div>` : ""}
+          ${c.website ? `<div class="cred-website">${escapeHtml(c.website)}</div>` : ""}
+        </div>
+      </div>
+    `;
+    tile.addEventListener("click", () => openCredViewModal(c.id));
+    grid.appendChild(tile);
+  }
+}
+
+$("#credSearchInput").addEventListener("input", renderCredentials);
+
+/* ---- Add / Edit credential modal ---- */
+
+const credModal = $("#credModal");
+const credForm = $("#credForm");
+let editingCredId = null;
+
+// Mixed-case letters/digits/symbols, excluding visually-confusable characters
+// (0/O, 1/l/I) so a generated password is never ambiguous when read off-screen.
+const PASSWORD_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*()-_=+";
+
+function generateStrongPassword(length) {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  return Array.from(bytes, (b) => PASSWORD_CHARS[b % PASSWORD_CHARS.length]).join("");
+}
+
+$("#credGenPassBtn").addEventListener("click", () => {
+  const input = $("#cred_password");
+  input.value = generateStrongPassword(16);
+  // Show it immediately — generating a password you then can't see defeats
+  // the point of showing it in a form at all.
+  input.type = "text";
+  $('[data-eye-toggle="cred_password"]').textContent = "🙈";
+});
+
+function resetCredForm() {
+  credForm.reset();
+  resetPasswordToggle("cred_password");
+  $("#credFormError").classList.add("hidden");
+  $("#credFormError").textContent = "";
+}
+
+function openAddCredModal() {
+  editingCredId = null;
+  resetCredForm();
+  $("#credModalTitle").textContent = "Add credential";
+  credModal.classList.remove("hidden");
+  $("#cred_name").focus();
+}
+
+function openEditCredModal(id) {
+  const c = credentials.find((x) => x.id === id);
+  if (!c) return;
+  editingCredId = id;
+  resetCredForm();
+  $("#credModalTitle").textContent = "Edit credential";
+  $("#cred_name").value = c.name || "";
+  $("#cred_username").value = c.username || "";
+  $("#cred_password").value = c.password || "";
+  $("#cred_website").value = c.website || "";
+  $("#cred_notes").value = c.notes || "";
+  credModal.classList.remove("hidden");
+}
+
+$("#addCredBtn").addEventListener("click", openAddCredModal);
+$("#credsEmptyAddBtn").addEventListener("click", openAddCredModal);
+
+credForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const formError = $("#credFormError");
+  formError.classList.add("hidden");
+
+  const saveBtn = credForm.querySelector('button[type="submit"]');
+  const originalLabel = saveBtn.textContent;
+
+  const credObj = {
+    name: $("#cred_name").value.trim(),
+    username: $("#cred_username").value.trim(),
+    password: $("#cred_password").value,
+    website: $("#cred_website").value.trim(),
+    notes: $("#cred_notes").value.trim(),
+  };
+
+  if (!credObj.name) {
+    formError.textContent = "Name is required.";
+    formError.classList.remove("hidden");
+    return;
+  }
+
+  try {
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving…";
+
+    const id = editingCredId || crypto.randomUUID();
+    const encrypted = await encryptObj(cryptoKey, credObj);
+    await idbPut("credentials", { id, ...encrypted });
+
+    const idx = credentials.findIndex((c) => c.id === id);
+    if (idx >= 0) {
+      credentials[idx] = { id, ...credObj };
+    } else {
+      credentials.push({ id, ...credObj });
+    }
+    credentials.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+
+    credModal.classList.add("hidden");
+    renderCredentials();
+    toast(editingCredId ? "Credential updated" : "Credential added");
+    queueDriveSync();
+  } catch (err) {
+    console.error("Failed to save credential", err);
+    formError.textContent = "Couldn't save the credential — " + (err && err.message ? err.message : "something went wrong") + ". Please try again.";
+    formError.classList.remove("hidden");
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = originalLabel;
+  }
+});
+
+/* ---- View credential modal ---- */
+
+const credViewModal = $("#credViewModal");
+let viewingCredId = null;
+let credRevealed = false;
+
+function openCredViewModal(id) {
+  const c = credentials.find((x) => x.id === id);
+  if (!c) return;
+  viewingCredId = id;
+  credRevealed = false;
+
+  $("#credViewName").textContent = c.name || "Unnamed";
+  $("#credViewUsername").textContent = c.username || "—";
+  $("#credViewPassword").textContent = c.password ? "••••••••" : "—";
+  $("#credRevealBtn").textContent = "👁 Reveal";
+
+  if (c.website) {
+    $("#credViewWebsite").textContent = c.website;
+    $("#credViewWebsite").href = /^https?:\/\//i.test(c.website) ? c.website : `https://${c.website}`;
+    $("#credViewWebsiteRow").classList.remove("hidden");
+  } else {
+    $("#credViewWebsiteRow").classList.add("hidden");
+  }
+  $("#credViewNotes").textContent = c.notes || "";
+
+  credViewModal.classList.remove("hidden");
+}
+
+$("#credRevealBtn").addEventListener("click", () => {
+  const c = credentials.find((x) => x.id === viewingCredId);
+  if (!c) return;
+  credRevealed = !credRevealed;
+  $("#credViewPassword").textContent = credRevealed ? (c.password || "—") : (c.password ? "••••••••" : "—");
+  $("#credRevealBtn").textContent = credRevealed ? "🙈 Hide" : "👁 Reveal";
+});
+
+$("#credCopyUsernameBtn").addEventListener("click", async () => {
+  const c = credentials.find((x) => x.id === viewingCredId);
+  if (!c) return;
+  await copyToClipboard(c.username || "", "Username");
+});
+
+$("#credCopyPasswordBtn").addEventListener("click", async () => {
+  const c = credentials.find((x) => x.id === viewingCredId);
+  if (!c) return;
+  await copyToClipboard(c.password || "", "Password");
+});
+
+$("#editCredBtn").addEventListener("click", () => {
+  credViewModal.classList.add("hidden");
+  openEditCredModal(viewingCredId);
+});
+
+$("#deleteCredBtn").addEventListener("click", async () => {
+  const c = credentials.find((x) => x.id === viewingCredId);
+  if (!c) return;
+  if (!confirm(`Delete "${c.name || "this credential"}"? This cannot be undone.`)) return;
+  await idbDelete("credentials", viewingCredId);
+  credentials = credentials.filter((x) => x.id !== viewingCredId);
+  credViewModal.classList.add("hidden");
+  renderCredentials();
+  toast("Credential deleted");
+  queueDriveSync();
+});
+
 /* ---------------------- Export / Import (shared by file + Drive) ---------------------- */
 
 async function buildBackupObject() {
@@ -1599,6 +1896,7 @@ async function buildBackupObject() {
   const cardRecords = await idbGetAll("cards");
   const documentRecords = await idbGetAll("documents");
   const folderRecords = await idbGetAll("folders");
+  const credentialRecords = await idbGetAll("credentials");
   return {
     app: "vault",
     version: 1,
@@ -1607,15 +1905,16 @@ async function buildBackupObject() {
     cards: cardRecords,
     documents: documentRecords,
     folders: folderRecords,
+    credentials: credentialRecords,
   };
 }
 
 // A full export has `meta` (so it can restore an entire vault from scratch);
-// a scoped export (cards-only / documents-only) doesn't — that's exactly
-// the signal import uses to tell the two apart automatically.
+// a scoped export (cards-only / documents-only / credentials-only) doesn't —
+// that's exactly the signal import uses to tell the two apart automatically.
 function isValidBackupObject(backup) {
   return !!backup && typeof backup === "object" &&
-    (Array.isArray(backup.cards) || Array.isArray(backup.documents) || Array.isArray(backup.folders));
+    (Array.isArray(backup.cards) || Array.isArray(backup.documents) || Array.isArray(backup.folders) || Array.isArray(backup.credentials));
 }
 
 async function restoreFromBackupObject(backup) {
@@ -1626,16 +1925,20 @@ async function restoreFromBackupObject(backup) {
   await idbClear("cards");
   await idbClear("documents");
   await idbClear("folders");
+  await idbClear("credentials");
   await idbPut("meta", backup.meta);
   for (const rec of backup.cards) {
     await idbPut("cards", rec);
   }
-  // older backups (pre-Documents/Folders features) simply won't have these fields
+  // older backups (pre-Documents/Folders/Credentials features) simply won't have these fields
   for (const rec of backup.documents || []) {
     await idbPut("documents", rec);
   }
   for (const rec of backup.folders || []) {
     await idbPut("folders", rec);
+  }
+  for (const rec of backup.credentials || []) {
+    await idbPut("credentials", rec);
   }
 
   // force a fresh unlock against the restored vault
@@ -1643,6 +1946,7 @@ async function restoreFromBackupObject(backup) {
   cards = [];
   documents = [];
   folders = [];
+  credentials = [];
   currentDocFolder = null;
   appEl.classList.add("hidden");
   showUnlockForm("Backup restored. Enter its master passphrase to unlock.");
@@ -1672,6 +1976,7 @@ async function applyRemoteSnapshotSilently(backup) {
   await idbClear("cards");
   await idbClear("documents");
   await idbClear("folders");
+  await idbClear("credentials");
   await idbPut("meta", backup.meta);
   for (const rec of backup.cards) {
     await idbPut("cards", rec);
@@ -1682,22 +1987,28 @@ async function applyRemoteSnapshotSilently(backup) {
   for (const rec of backup.folders || []) {
     await idbPut("folders", rec);
   }
+  for (const rec of backup.credentials || []) {
+    await idbPut("credentials", rec);
+  }
 
   await loadCards();
   await loadDocuments();
   await loadFolders();
+  await loadCredentials();
   renderGrid();
   renderFolderBar();
   renderDocuments();
+  renderCredentials();
   return true;
 }
 
-// Adds a scoped export's records (cards-only / documents-only) into the
-// vault that's already open, instead of replacing anything — the records
-// are still ciphertext under the SAME passphrase-derived key, so this only
-// works for a file exported from this very vault.
+// Adds a scoped export's records (cards-only / documents-only /
+// credentials-only) into the vault that's already open, instead of replacing
+// anything — the records are still ciphertext under the SAME
+// passphrase-derived key, so this only works for a file exported from this
+// very vault.
 async function mergeImportBackup(backup) {
-  const sample = (backup.cards && backup.cards[0]) || (backup.documents && backup.documents[0]) || (backup.folders && backup.folders[0]);
+  const sample = (backup.cards && backup.cards[0]) || (backup.documents && backup.documents[0]) || (backup.folders && backup.folders[0]) || (backup.credentials && backup.credentials[0]);
   if (sample) {
     try {
       await decryptObj(cryptoKey, sample);
@@ -1709,6 +2020,7 @@ async function mergeImportBackup(backup) {
   const addedCards = (backup.cards || []).length;
   const addedDocs = (backup.documents || []).length;
   const addedFolders = (backup.folders || []).length;
+  const addedCreds = (backup.credentials || []).length;
 
   for (const rec of backup.cards || []) {
     await idbPut("cards", rec);
@@ -1718,6 +2030,9 @@ async function mergeImportBackup(backup) {
   }
   for (const rec of backup.documents || []) {
     await idbPut("documents", rec);
+  }
+  for (const rec of backup.credentials || []) {
+    await idbPut("credentials", rec);
   }
 
   if (backup.cards) {
@@ -1730,19 +2045,25 @@ async function mergeImportBackup(backup) {
     renderFolderBar();
     renderDocuments();
   }
+  if (backup.credentials) {
+    await loadCredentials();
+    renderCredentials();
+  }
 
-  return { addedCards, addedDocs, addedFolders };
+  return { addedCards, addedDocs, addedFolders, addedCreds };
 }
 
-function describeMergeResult({ addedCards, addedDocs, addedFolders }) {
+function describeMergeResult({ addedCards, addedDocs, addedFolders, addedCreds }) {
   const parts = [];
   if (addedCards) parts.push(`${addedCards} card${addedCards === 1 ? "" : "s"}`);
   if (addedFolders) parts.push(`${addedFolders} folder${addedFolders === 1 ? "" : "s"}`);
   if (addedDocs) parts.push(`${addedDocs} document${addedDocs === 1 ? "" : "s"}`);
+  if (addedCreds) parts.push(`${addedCreds} credential${addedCreds === 1 ? "" : "s"}`);
   return parts.length ? `Imported ${parts.join(", ")}` : "Nothing to import — that file was empty.";
 }
 
 $("#exportBtn").addEventListener("click", () => {
+  settingsModal.classList.add("hidden"); // opened from within Settings — swap it out instead of stacking on top
   $("#exportModal").classList.remove("hidden");
 });
 
@@ -1764,6 +2085,9 @@ $("#exportModal").addEventListener("click", async (e) => {
       folders: await idbGetAll("folders"),
     };
     suffix = "documents";
+  } else if (scope === "credentials") {
+    backup = { app: "vault", version: 1, exportedAt: new Date().toISOString(), credentials: await idbGetAll("credentials") };
+    suffix = "credentials";
   } else {
     backup = await buildBackupObject();
     suffix = "full";
@@ -2136,6 +2460,7 @@ $("#signOutBtn").addEventListener("click", () => {
   cards = [];
   documents = [];
   folders = [];
+  credentials = [];
   currentDocFolder = null;
   appEl.classList.add("hidden");
   showGoogleGate();

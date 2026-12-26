@@ -83,6 +83,32 @@ input:focus, select:focus, textarea:focus {
   font-size: 0.85rem;
 }
 
+/* ---------- Password visibility toggle ---------- */
+.password-field-wrap { position: relative; display: block; }
+.password-field-wrap input { padding-right: 40px; }
+.eye-toggle-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 6px 8px;
+  color: var(--muted);
+  border-radius: 8px;
+}
+.eye-toggle-btn:hover { background: var(--surface-2); color: var(--text); }
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .field-hint {
   font-size: 0.78rem;
   min-height: 1em;
@@ -352,6 +378,67 @@ input:focus, select:focus, textarea:focus {
 .btn-whatsapp { background: #25d366; color: #fff; }
 .btn-whatsapp:hover { opacity: 0.88; }
 
+/* ---------- Credentials ---------- */
+.creds-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 14px;
+}
+.cred-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+.cred-tile:hover { transform: translateY(-3px); }
+.cred-tile-top { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.cred-icon {
+  font-size: 1.5rem;
+  line-height: 1;
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.cred-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.cred-name {
+  font-weight: 700;
+  font-size: 0.95rem;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cred-username, .cred-website {
+  font-size: 0.78rem;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cred-website { color: var(--accent); }
+
+.cred-view-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+.cred-view-row:first-child { border-top: none; padding-top: 0; }
+
 /* ---------- Card tile (dashboard) ---------- */
 .card-tile {
   border-radius: var(--radius);
@@ -587,7 +674,7 @@ input:focus, select:focus, textarea:focus {
   .span-2 { grid-column: span 1; }
   .image-row, .view-images { grid-template-columns: 1fr; }
   .search-input { max-width: 100%; order: 3; flex-basis: 100%; }
-  .docs-grid { grid-template-columns: 1fr; }
+  .docs-grid, .creds-grid { grid-template-columns: 1fr; }
   .doc-tile { flex-wrap: wrap; }
   .subbar-actions { margin-left: 0; order: 4; flex-basis: 100%; }
 }

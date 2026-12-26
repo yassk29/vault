@@ -32,14 +32,23 @@
 
     <form id="setupForm" class="hidden" autocomplete="off">
       <p class="muted small">Create a master passphrase for your vault. Choose carefully — it can't be reset.</p>
-      <input type="password" id="setupPass1" placeholder="New master passphrase" required minlength="6" autocomplete="new-password" />
-      <input type="password" id="setupPass2" placeholder="Confirm passphrase" required minlength="6" autocomplete="new-password" />
+      <span class="password-field-wrap">
+        <input type="password" id="setupPass1" placeholder="New master passphrase" required minlength="6" autocomplete="new-password" />
+        <button type="button" class="eye-toggle-btn" data-eye-toggle="setupPass1" tabindex="-1" title="Show passphrase">👁</button>
+      </span>
+      <span class="password-field-wrap">
+        <input type="password" id="setupPass2" placeholder="Confirm passphrase" required minlength="6" autocomplete="new-password" />
+        <button type="button" class="eye-toggle-btn" data-eye-toggle="setupPass2" tabindex="-1" title="Show passphrase">👁</button>
+      </span>
       <div id="setupError" class="form-error hidden"></div>
       <button type="submit" class="btn btn-primary btn-block">Create vault</button>
     </form>
 
     <form id="unlockForm" class="hidden" autocomplete="off">
-      <input type="password" id="unlockPass" placeholder="Master passphrase" required autocomplete="current-password" autofocus />
+      <span class="password-field-wrap">
+        <input type="password" id="unlockPass" placeholder="Master passphrase" required autocomplete="current-password" autofocus />
+        <button type="button" class="eye-toggle-btn" data-eye-toggle="unlockPass" tabindex="-1" title="Show passphrase">👁</button>
+      </span>
       <div id="unlockError" class="form-error hidden"></div>
       <button type="submit" class="btn btn-primary btn-block">Unlock</button>
     </form>
@@ -65,13 +74,16 @@
     <div class="tab-switch">
       <button type="button" id="tabCardsBtn" class="tab-btn active">💳 Cards</button>
       <button type="button" id="tabDocsBtn" class="tab-btn">📄 Documents</button>
+      <button type="button" id="tabCredsBtn" class="tab-btn">🔑 Credentials</button>
     </div>
     <input type="search" id="searchInput" class="search-input" placeholder="Search bank, nickname, holder…" />
     <input type="search" id="docSearchInput" class="search-input hidden" placeholder="Search documents by name…" />
+    <input type="search" id="credSearchInput" class="search-input hidden" placeholder="Search name, username, website…" />
     <div class="subbar-actions">
       <button id="addCardBtn" class="btn btn-primary">+ Add card</button>
       <button type="button" class="btn btn-ghost hidden" id="newFolderBtn">+ New folder</button>
       <button type="button" class="btn btn-primary hidden" id="uploadDocBtn">+ Upload document</button>
+      <button type="button" class="btn btn-primary hidden" id="addCredBtn">+ Add credential</button>
     </div>
   </div>
 
@@ -95,6 +107,16 @@
         <button class="btn btn-primary" id="docsEmptyAddBtn">+ Upload document</button>
       </div>
       <div id="docsGrid" class="docs-grid"></div>
+    </section>
+
+    <section id="credentialsSection" class="hidden">
+      <div id="credsEmptyState" class="empty-state hidden">
+        <div class="empty-emoji">🔑</div>
+        <h2 id="credsEmptyTitle">No credentials yet</h2>
+        <p class="muted">Save passwords, Wi-Fi keys, API keys, PINs — encrypted the same way as your cards.</p>
+        <button class="btn btn-primary" id="credsEmptyAddBtn">+ Add credential</button>
+      </div>
+      <div id="credsGrid" class="creds-grid"></div>
     </section>
   </main>
 </div>
@@ -186,7 +208,8 @@
       <div class="export-options">
         <button type="button" class="btn btn-ghost btn-block" data-export-scope="cards">💳 Cards only</button>
         <button type="button" class="btn btn-ghost btn-block" data-export-scope="documents">📄 Documents only</button>
-        <button type="button" class="btn btn-primary btn-block" data-export-scope="all">Everything (Cards + Documents)</button>
+        <button type="button" class="btn btn-ghost btn-block" data-export-scope="credentials">🔑 Credentials only</button>
+        <button type="button" class="btn btn-primary btn-block" data-export-scope="all">Everything (Cards + Documents + Credentials)</button>
       </div>
     </div>
   </div>
@@ -206,15 +229,24 @@
       </p>
       <label class="span-2" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">
         Current passphrase
-        <input type="password" id="cp_current" required autocomplete="current-password" />
+        <span class="password-field-wrap">
+          <input type="password" id="cp_current" required autocomplete="current-password" />
+          <button type="button" class="eye-toggle-btn" data-eye-toggle="cp_current" tabindex="-1" title="Show passphrase">👁</button>
+        </span>
       </label>
       <label class="span-2" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">
         New passphrase
-        <input type="password" id="cp_new1" required minlength="6" autocomplete="new-password" />
+        <span class="password-field-wrap">
+          <input type="password" id="cp_new1" required minlength="6" autocomplete="new-password" />
+          <button type="button" class="eye-toggle-btn" data-eye-toggle="cp_new1" tabindex="-1" title="Show passphrase">👁</button>
+        </span>
       </label>
       <label class="span-2" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">
         Confirm new passphrase
-        <input type="password" id="cp_new2" required minlength="6" autocomplete="new-password" />
+        <span class="password-field-wrap">
+          <input type="password" id="cp_new2" required minlength="6" autocomplete="new-password" />
+          <button type="button" class="eye-toggle-btn" data-eye-toggle="cp_new2" tabindex="-1" title="Show passphrase">👁</button>
+        </span>
       </label>
       <div id="changePassError" class="form-error hidden"></div>
       <div class="modal-footer">
@@ -307,6 +339,90 @@
         <button type="submit" class="btn btn-primary">Create folder</button>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- ============ ADD / EDIT CREDENTIAL MODAL ============ -->
+<div id="credModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2 id="credModalTitle">Add credential</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <form id="credForm" class="modal-body">
+      <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;">
+        Name
+        <input type="text" id="cred_name" required placeholder="e.g. HDFC NetBanking, AWS, Office Wi-Fi" />
+      </label>
+      <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;">
+        Username / email
+        <input type="text" id="cred_username" placeholder="Username or email" autocomplete="off" />
+      </label>
+      <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;">
+        <span class="field-label-row">
+          Password
+          <button type="button" class="btn btn-ghost btn-small" id="credGenPassBtn">Make a strong password</button>
+        </span>
+        <span class="password-field-wrap">
+          <input type="password" id="cred_password" placeholder="Password" autocomplete="new-password" />
+          <button type="button" class="eye-toggle-btn" data-eye-toggle="cred_password" tabindex="-1" title="Show password">👁</button>
+        </span>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;">
+        Website
+        <input type="text" id="cred_website" placeholder="https://…" />
+      </label>
+      <label style="display:flex;flex-direction:column;gap:6px;">
+        Notes
+        <textarea id="cred_notes" rows="2" placeholder="PINs, security answers, API keys, anything else"></textarea>
+      </label>
+      <div id="credFormError" class="form-error hidden"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save credential</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ VIEW CREDENTIAL MODAL ============ -->
+<div id="credViewModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2 id="credViewName">Credential</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="cred-view-row">
+        <div>
+          <div class="label">Username / email</div>
+          <div id="credViewUsername">—</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-small" id="credCopyUsernameBtn">Copy</button>
+      </div>
+      <div class="cred-view-row">
+        <div>
+          <div class="label">Password</div>
+          <div id="credViewPassword">••••••••</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-ghost btn-small" id="credRevealBtn">👁 Reveal</button>
+          <button type="button" class="btn btn-ghost btn-small" id="credCopyPasswordBtn">Copy</button>
+        </div>
+      </div>
+      <div id="credViewWebsiteRow" class="cred-view-row hidden">
+        <div>
+          <div class="label">Website</div>
+          <a id="credViewWebsite" href="#" target="_blank" rel="noopener"></a>
+        </div>
+      </div>
+      <p id="credViewNotes" class="muted notes-text"></p>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger" id="deleteCredBtn">Delete</button>
+        <button type="button" class="btn btn-ghost" id="editCredBtn">Edit</button>
+        <button type="button" class="btn btn-primary" data-close>Close</button>
+      </div>
+    </div>
   </div>
 </div>
 
