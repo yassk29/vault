@@ -10,6 +10,12 @@
    to Drive in the background after every change.
    ====================================================================== */
 
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch((e) => console.error("SW registration failed", e));
+  });
+}
+
 const DB_NAME = "cardVaultDB";
 const DB_VERSION = 4;
 const VERIFIER_PLAINTEXT = "card-vault-ok";
@@ -153,6 +159,52 @@ async function decryptObj(key, record) {
   return JSON.parse(new TextDecoder().decode(dec));
 }
 
+/* ---------------------- Data Encryption Key (DEK) + recovery code ----------------------
+   Cards/documents/folders/credentials are all encrypted under one random DEK (held in
+   memory as `cryptoKey` once unlocked), never directly under a passphrase-derived key.
+   The DEK itself is encrypted ("wrapped") two separate ways — once under a key derived
+   from the master passphrase, once under a key derived from a recovery code — and both
+   wrapped copies are stored in `meta`. This is what lets "change passphrase" skip
+   re-encrypting any data (it only re-wraps the DEK) and lets a lost passphrase be
+   recovered without losing data, as long as the recovery code was saved. */
+
+async function generateDek() {
+  // extractable: true — the DEK must be exportable so it can be wrapped under both the
+  // passphrase key and the recovery key (and re-wrapped when either one changes).
+  return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+}
+
+async function wrapDek(wrappingKey, dek) {
+  const raw = await crypto.subtle.exportKey("raw", dek);
+  return encryptObj(wrappingKey, { dek: b64enc(raw) });
+}
+
+async function unwrapDek(wrappingKey, wrapped) {
+  const { dek } = await decryptObj(wrappingKey, wrapped);
+  return crypto.subtle.importKey("raw", b64dec(dek), { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+}
+
+// Uppercase letters + digits only, minus visually-confusable characters (0/O, 1/I/L) —
+// a recovery code has to be legible if someone writes it down by hand.
+const RECOVERY_CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+function generateRecoveryCode() {
+  const groups = [];
+  for (let g = 0; g < 4; g++) {
+    const rand = crypto.getRandomValues(new Uint8Array(5));
+    let group = "";
+    for (let i = 0; i < 5; i++) {
+      group += RECOVERY_CODE_CHARS[rand[i] % RECOVERY_CODE_CHARS.length];
+    }
+    groups.push(group);
+  }
+  return groups.join("-");
+}
+// Strips formatting/whitespace and uppercases before deriving a key from it, so
+// "xf3kd 9xqwm-2lpyt 8hrbn" and "XF3KD-9XQWM-2LPYT-8HRBN" derive the same key.
+function normalizeRecoveryCode(input) {
+  return (input || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
 /* ---------------------- App state / DOM refs ---------------------- */
 
 const $ = (sel) => document.querySelector(sel);
@@ -227,6 +279,42 @@ function showUnlockForm(subtitle) {
   resetPasswordToggle("unlockPass");
   lockSubtitle.textContent = subtitle || "Enter your master passphrase to unlock.";
 }
+
+/* ---------------------- Recovery code reveal ---------------------- */
+
+// Shown once after setup, after a one-time migration to the DEK scheme, and after
+// regenerating the code from Settings. Returns a Promise that resolves once the user
+// ticks the confirm checkbox and clicks Continue — callers that need to do something
+// right after (like unlocking into the app) just await it.
+function showRecoveryCodeModal(code) {
+  const modal = $("#recoveryCodeModal");
+  const display = $("#recoveryCodeDisplay");
+  const check = $("#recoveryCodeConfirmCheck");
+  const continueBtn = $("#recoveryCodeContinueBtn");
+
+  display.textContent = code;
+  check.checked = false;
+  continueBtn.disabled = true;
+  modal.classList.remove("hidden");
+
+  return new Promise((resolve) => {
+    const onCheck = () => {
+      continueBtn.disabled = !check.checked;
+    };
+    const onContinue = () => {
+      check.removeEventListener("change", onCheck);
+      continueBtn.removeEventListener("click", onContinue);
+      modal.classList.add("hidden");
+      resolve();
+    };
+    check.addEventListener("change", onCheck);
+    continueBtn.addEventListener("click", onContinue);
+  });
+}
+
+$("#recoveryCodeCopyBtn").addEventListener("click", () => {
+  copyToClipboard($("#recoveryCodeDisplay").textContent, "Recovery code");
+});
 
 /* ---------------------- Boot ---------------------- */
 
@@ -305,18 +393,90 @@ setupForm.addEventListener("submit", async (e) => {
 
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const saltB64 = b64enc(salt);
-  const key = await deriveKey(p1, saltB64);
-  const verifier = await encryptObj(key, { check: VERIFIER_PLAINTEXT });
+  const passKey = await deriveKey(p1, saltB64);
 
-  await idbPut("meta", { id: "config", salt: saltB64, verifier });
-  cryptoKey = key;
+  const dek = await generateDek();
+  const recoveryCode = generateRecoveryCode();
+  const recoverySaltB64 = b64enc(crypto.getRandomValues(new Uint8Array(16)));
+  const recoveryKey = await deriveKey(normalizeRecoveryCode(recoveryCode), recoverySaltB64);
+
+  const wrappedDekByPass = await wrapDek(passKey, dek);
+  const wrappedDekByRecovery = await wrapDek(recoveryKey, dek);
+  const verifier = await encryptObj(dek, { check: VERIFIER_PLAINTEXT });
+
+  await idbPut("meta", {
+    id: "config",
+    salt: saltB64,
+    recoverySalt: recoverySaltB64,
+    wrappedDekByPass,
+    wrappedDekByRecovery,
+    verifier,
+    dekVersion: 2,
+  });
+  cryptoKey = dek;
   cards = [];
   documents = [];
   folders = [];
   credentials = [];
   showApp();
   syncToDriveNow(); // first-ever push, so Drive has a copy from the start
+  await showRecoveryCodeModal(recoveryCode);
 });
+
+// A vault created before the DEK scheme existed has cards/documents/folders/credentials
+// encrypted directly under the passphrase-derived key, and no recovery code at all. This
+// runs once, right after such a vault's first successful unlock on the new code: it
+// generates a fresh DEK + recovery code, re-encrypts every record under the DEK (the only
+// time that's still necessary — from here on, changing the passphrase never touches
+// record ciphertext again), and returns the recovery code so the caller can show it to
+// the user. `passKey` must already be verified correct, and cards/documents/folders/
+// credentials must already be the decrypted in-memory arrays (loaded under passKey).
+async function migrateToDekScheme(passKey, saltB64) {
+  const dek = await generateDek();
+  const recoveryCode = generateRecoveryCode();
+  const recoverySaltB64 = b64enc(crypto.getRandomValues(new Uint8Array(16)));
+  const recoveryKey = await deriveKey(normalizeRecoveryCode(recoveryCode), recoverySaltB64);
+
+  const [reEncryptedCards, reEncryptedDocs, reEncryptedFolders, reEncryptedCreds] = await Promise.all([
+    Promise.all(cards.map(async (c) => {
+      const { id, ...fields } = c;
+      return { id, ...(await encryptObj(dek, fields)) };
+    })),
+    Promise.all(documents.map(async (d) => {
+      const { id, ...fields } = d;
+      return { id, ...(await encryptObj(dek, fields)) };
+    })),
+    Promise.all(folders.map(async (f) => {
+      const { id, ...fields } = f;
+      return { id, ...(await encryptObj(dek, fields)) };
+    })),
+    Promise.all(credentials.map(async (c) => {
+      const { id, ...fields } = c;
+      return { id, ...(await encryptObj(dek, fields)) };
+    })),
+  ]);
+  for (const rec of reEncryptedCards) await idbPut("cards", rec);
+  for (const rec of reEncryptedDocs) await idbPut("documents", rec);
+  for (const rec of reEncryptedFolders) await idbPut("folders", rec);
+  for (const rec of reEncryptedCreds) await idbPut("credentials", rec);
+
+  const wrappedDekByPass = await wrapDek(passKey, dek);
+  const wrappedDekByRecovery = await wrapDek(recoveryKey, dek);
+  const verifier = await encryptObj(dek, { check: VERIFIER_PLAINTEXT });
+
+  await idbPut("meta", {
+    id: "config",
+    salt: saltB64,
+    recoverySalt: recoverySaltB64,
+    wrappedDekByPass,
+    wrappedDekByRecovery,
+    verifier,
+    dekVersion: 2,
+  });
+
+  cryptoKey = dek;
+  return recoveryCode;
+}
 
 unlockForm.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -326,25 +486,137 @@ unlockForm.addEventListener("submit", async (e) => {
 
   const meta = await idbGet("meta", "config");
   try {
-    const key = await deriveKey(pass, meta.salt);
-    const check = await decryptObj(key, meta.verifier);
+    const passKey = await deriveKey(pass, meta.salt);
+
+    if (meta.dekVersion === 2) {
+      const dek = await unwrapDek(passKey, meta.wrappedDekByPass);
+      const check = await decryptObj(dek, meta.verifier);
+      if (check.check !== VERIFIER_PLAINTEXT) {
+        throw new Error("mismatch");
+      }
+      cryptoKey = dek;
+      await loadCards();
+      await loadDocuments();
+      await loadFolders();
+      await loadCredentials();
+      showApp();
+      if (pendingInitialPush) {
+        pendingInitialPush = false;
+        syncToDriveNow();
+      }
+      return;
+    }
+
+    // Pre-DEK-scheme vault: verify the passphrase the old way (records are still
+    // encrypted directly under it), then migrate in place before entering the app.
+    const check = await decryptObj(passKey, meta.verifier);
     if (check.check !== VERIFIER_PLAINTEXT) {
       throw new Error("mismatch");
     }
-    cryptoKey = key;
+    cryptoKey = passKey;
     await loadCards();
     await loadDocuments();
     await loadFolders();
     await loadCredentials();
+    const recoveryCode = await migrateToDekScheme(passKey, meta.salt);
+    pendingInitialPush = false;
     showApp();
-    if (pendingInitialPush) {
-      pendingInitialPush = false;
-      syncToDriveNow();
-    }
+    syncToDriveNow(); // push the migrated (DEK-encrypted) vault right away
+    await showRecoveryCodeModal(recoveryCode);
   } catch (_err) {
     err.textContent = "Wrong passphrase. Try again.";
     err.classList.remove("hidden");
   }
+});
+
+/* ---------------------- Forgot passphrase (recovery code) ---------------------- */
+
+const recoverModal = $("#recoverModal");
+const recoverCodeForm = $("#recoverCodeForm");
+const recoverNewPassForm = $("#recoverNewPassForm");
+let recoveredDek = null; // holds the unwrapped DEK between the two recover-modal steps
+
+$("#forgotPassBtn").addEventListener("click", () => {
+  recoveredDek = null;
+  recoverCodeForm.reset();
+  recoverNewPassForm.reset();
+  $("#recoverCodeError").classList.add("hidden");
+  $("#recoverNewPassError").classList.add("hidden");
+  recoverCodeForm.classList.remove("hidden");
+  recoverNewPassForm.classList.add("hidden");
+  recoverModal.classList.remove("hidden");
+});
+
+recoverCodeForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("#recoverCodeError");
+  err.classList.add("hidden");
+
+  const meta = await idbGet("meta", "config");
+  if (meta.dekVersion !== 2 || !meta.wrappedDekByRecovery) {
+    err.textContent = "Recovery isn't set up for this vault yet — unlock it normally once first.";
+    err.classList.remove("hidden");
+    return;
+  }
+
+  try {
+    const recoveryKey = await deriveKey(normalizeRecoveryCode($("#recoverCodeInput").value), meta.recoverySalt);
+    const dek = await unwrapDek(recoveryKey, meta.wrappedDekByRecovery);
+    const check = await decryptObj(dek, meta.verifier);
+    if (check.check !== VERIFIER_PLAINTEXT) {
+      throw new Error("mismatch");
+    }
+    recoveredDek = dek;
+    resetPasswordToggle("recoverNewPass1");
+    resetPasswordToggle("recoverNewPass2");
+    recoverCodeForm.classList.add("hidden");
+    recoverNewPassForm.classList.remove("hidden");
+  } catch (_err) {
+    err.textContent = "Incorrect recovery code.";
+    err.classList.remove("hidden");
+  }
+});
+
+recoverNewPassForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("#recoverNewPassError");
+  err.classList.add("hidden");
+
+  const next1 = $("#recoverNewPass1").value;
+  const next2 = $("#recoverNewPass2").value;
+  if (next1 !== next2) {
+    err.textContent = "Passphrases don't match.";
+    err.classList.remove("hidden");
+    return;
+  }
+  if (next1.length < 6) {
+    err.textContent = "Use at least 6 characters.";
+    err.classList.remove("hidden");
+    return;
+  }
+  if (!recoveredDek) {
+    err.textContent = "Something went wrong — start over.";
+    err.classList.remove("hidden");
+    return;
+  }
+
+  const meta = await idbGet("meta", "config");
+  const newSaltB64 = b64enc(crypto.getRandomValues(new Uint8Array(16)));
+  const newKey = await deriveKey(next1, newSaltB64);
+  const wrappedDekByPass = await wrapDek(newKey, recoveredDek);
+
+  await idbPut("meta", { ...meta, salt: newSaltB64, wrappedDekByPass });
+
+  cryptoKey = recoveredDek;
+  recoveredDek = null;
+  await loadCards();
+  await loadDocuments();
+  await loadFolders();
+  await loadCredentials();
+  recoverModal.classList.add("hidden");
+  showApp();
+  syncToDriveNow();
+  toast("Passphrase reset — your vault is unlocked.");
 });
 
 // Re-locks the vault (clears the key + in-memory data from this tab) without
@@ -474,15 +746,16 @@ changePassForm.addEventListener("submit", async (e) => {
 
   try {
     const meta = await idbGet("meta", "config");
-    let currentlyValid = false;
+    let dek = null;
     try {
       const currentKey = await deriveKey(current, meta.salt);
-      const check = await decryptObj(currentKey, meta.verifier);
-      currentlyValid = check.check === VERIFIER_PLAINTEXT;
+      dek = await unwrapDek(currentKey, meta.wrappedDekByPass);
+      const check = await decryptObj(dek, meta.verifier);
+      if (check.check !== VERIFIER_PLAINTEXT) dek = null;
     } catch (_err) {
-      currentlyValid = false;
+      dek = null;
     }
-    if (!currentlyValid) {
+    if (!dek) {
       err.textContent = "Current passphrase is incorrect.";
       err.classList.remove("hidden");
       return;
@@ -491,64 +764,18 @@ changePassForm.addEventListener("submit", async (e) => {
     submitBtn.disabled = true;
     submitBtn.textContent = "Updating…";
 
-    const newSalt = crypto.getRandomValues(new Uint8Array(16));
-    const newSaltB64 = b64enc(newSalt);
+    // The DEK that actually encrypts every card/document/folder/credential never
+    // changes here — only its passphrase-wrapped copy does, so no record needs
+    // re-encrypting and the recovery code (wrapped separately) keeps working.
+    const newSaltB64 = b64enc(crypto.getRandomValues(new Uint8Array(16)));
     const newKey = await deriveKey(next1, newSaltB64);
-    const newVerifier = await encryptObj(newKey, { check: VERIFIER_PLAINTEXT });
+    const wrappedDekByPass = await wrapDek(newKey, dek);
 
-    // We already hold every card's, document's, folder's, and credential's
-    // plaintext in memory — re-encrypt each under the new key rather than
-    // decrypting from disk again. Do all the (fast, parallel) crypto work
-    // before touching IndexedDB, so there's no window where some records
-    // are re-keyed and others aren't.
-    const [reEncryptedCards, reEncryptedDocs, reEncryptedFolders, reEncryptedCreds] = await Promise.all([
-      Promise.all(
-        cards.map(async (c) => {
-          const { id, ...fields } = c;
-          const encrypted = await encryptObj(newKey, fields);
-          return { id, ...encrypted };
-        })
-      ),
-      Promise.all(
-        documents.map(async (d) => {
-          const { id, ...fields } = d;
-          const encrypted = await encryptObj(newKey, fields);
-          return { id, ...encrypted };
-        })
-      ),
-      Promise.all(
-        folders.map(async (f) => {
-          const { id, ...fields } = f;
-          const encrypted = await encryptObj(newKey, fields);
-          return { id, ...encrypted };
-        })
-      ),
-      Promise.all(
-        credentials.map(async (c) => {
-          const { id, ...fields } = c;
-          const encrypted = await encryptObj(newKey, fields);
-          return { id, ...encrypted };
-        })
-      ),
-    ]);
-    for (const rec of reEncryptedCards) {
-      await idbPut("cards", rec);
-    }
-    for (const rec of reEncryptedDocs) {
-      await idbPut("documents", rec);
-    }
-    for (const rec of reEncryptedFolders) {
-      await idbPut("folders", rec);
-    }
-    for (const rec of reEncryptedCreds) {
-      await idbPut("credentials", rec);
-    }
-    await idbPut("meta", { id: "config", salt: newSaltB64, verifier: newVerifier });
+    await idbPut("meta", { ...meta, salt: newSaltB64, wrappedDekByPass });
 
-    cryptoKey = newKey;
     changePassModal.classList.add("hidden");
     toast("Master passphrase updated");
-    syncToDriveNow(); // push the newly re-encrypted vault right away
+    syncToDriveNow();
   } catch (err2) {
     console.error("Failed to change passphrase", err2);
     err.textContent = "Couldn't update the passphrase — nothing was changed. Try again.";
@@ -557,6 +784,52 @@ changePassForm.addEventListener("submit", async (e) => {
     submitBtn.disabled = false;
     submitBtn.textContent = originalLabel;
   }
+});
+
+/* ---------------------- Regenerate recovery code ---------------------- */
+
+const regenRecoveryModal = $("#regenRecoveryModal");
+const regenRecoveryForm = $("#regenRecoveryForm");
+
+$("#regenRecoveryBtn").addEventListener("click", () => {
+  settingsModal.classList.add("hidden"); // opened from within Settings — swap it out instead of stacking on top
+  regenRecoveryForm.reset();
+  resetPasswordToggle("regenRecoveryPass");
+  $("#regenRecoveryError").classList.add("hidden");
+  regenRecoveryModal.classList.remove("hidden");
+});
+
+regenRecoveryForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("#regenRecoveryError");
+  err.classList.add("hidden");
+
+  const meta = await idbGet("meta", "config");
+  let dek = null;
+  try {
+    const currentKey = await deriveKey($("#regenRecoveryPass").value, meta.salt);
+    dek = await unwrapDek(currentKey, meta.wrappedDekByPass);
+    const check = await decryptObj(dek, meta.verifier);
+    if (check.check !== VERIFIER_PLAINTEXT) dek = null;
+  } catch (_err) {
+    dek = null;
+  }
+  if (!dek) {
+    err.textContent = "Current passphrase is incorrect.";
+    err.classList.remove("hidden");
+    return;
+  }
+
+  const newRecoveryCode = generateRecoveryCode();
+  const newRecoverySaltB64 = b64enc(crypto.getRandomValues(new Uint8Array(16)));
+  const newRecoveryKey = await deriveKey(normalizeRecoveryCode(newRecoveryCode), newRecoverySaltB64);
+  const wrappedDekByRecovery = await wrapDek(newRecoveryKey, dek);
+
+  await idbPut("meta", { ...meta, recoverySalt: newRecoverySaltB64, wrappedDekByRecovery });
+
+  regenRecoveryModal.classList.add("hidden");
+  syncToDriveNow();
+  await showRecoveryCodeModal(newRecoveryCode);
 });
 
 function showApp() {
@@ -2666,7 +2939,12 @@ function toast(msg) {
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => m.classList.add("hidden"));
+    // recoveryCodeModal is deliberately not Esc-dismissible — the user must
+    // tick "I've saved it" so a freshly-generated code is never lost to a
+    // stray keypress.
+    document
+      .querySelectorAll(".modal-backdrop:not(.hidden):not(#recoveryCodeModal)")
+      .forEach((m) => m.classList.add("hidden"));
     $("#lightbox").classList.add("hidden");
   }
 });

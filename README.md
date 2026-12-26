@@ -19,12 +19,17 @@ syncs to Drive automatically after every change.
   appears in your normal Drive UI and no other app can read it). Your master
   passphrase is the only thing that can actually *decrypt* it — Google itself
   only ever stores ciphertext.
-- **Encrypted at rest.** The first time you set up the vault (once per
-  Google account) you choose a master passphrase. Every card (numbers, CVV,
-  notes, card images) and every document is encrypted with AES-256-GCM using
-  a key derived from that passphrase (PBKDF2, 200,000 iterations). The
-  passphrase itself is never stored or sent anywhere — only you know it, and
-  losing it means losing access to the data, by design.
+- **Encrypted at rest.** Every card (numbers, CVV, notes, card images),
+  document, folder, and credential is encrypted with AES-256-GCM under a
+  random data encryption key (DEK) generated once per vault. The DEK itself
+  is never stored in the clear — it's wrapped (encrypted) two separate ways:
+  once under a key derived from your master passphrase (PBKDF2, 200,000
+  iterations), and once under a key derived from a one-time **recovery code**
+  shown when you first set up the vault. Changing your passphrase just
+  re-wraps the same DEK, so it never touches your actual data; losing your
+  passphrase is recoverable with the recovery code (Settings → "Regenerate
+  recovery code" issues a new one), but losing *both* the passphrase and the
+  recovery code means losing access to the data, by design.
 - **Unlock once per session.** After signing in with Google you enter your
   passphrase once; it stays unlocked until you click "Lock", sign out, or
   leave it idle for 15 minutes (auto-lock). None of that signs you out of

@@ -157,6 +157,37 @@ input:focus, select:focus, textarea:focus {
 .btn-danger:hover { opacity: 0.85; }
 .btn-block { width: 100%; }
 .btn-small { padding: 6px 12px; font-size: 0.8rem; }
+.btn-link {
+  background: none;
+  border: none;
+  color: var(--accent);
+  padding: 4px;
+  margin-top: 4px;
+  font-size: 0.85rem;
+}
+.btn-link:hover { text-decoration: underline; }
+
+.recovery-code-display {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-align: center;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-top: 12px;
+  word-break: break-all;
+}
+.recovery-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
 
 .google-btn {
   display: flex;

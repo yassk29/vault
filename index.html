@@ -2,8 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>Vault</title>
+<meta name="theme-color" content="#5b5fef" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Vault" />
+<link rel="manifest" href="manifest.json" />
 <link rel="icon" type="image/svg+xml" href="favicon.svg" />
 <link rel="apple-touch-icon" href="apple-touch-icon.png" />
 <link rel="stylesheet" href="style.css" />
@@ -31,7 +37,7 @@
     </div>
 
     <form id="setupForm" class="hidden" autocomplete="off">
-      <p class="muted small">Create a master passphrase for your vault. Choose carefully — it can't be reset.</p>
+      <p class="muted small">Create a master passphrase for your vault. You'll get a one-time recovery code right after — save it somewhere safe in case you forget this passphrase.</p>
       <span class="password-field-wrap">
         <input type="password" id="setupPass1" placeholder="New master passphrase" required minlength="6" autocomplete="new-password" />
         <button type="button" class="eye-toggle-btn" data-eye-toggle="setupPass1" tabindex="-1" title="Show passphrase">👁</button>
@@ -51,6 +57,7 @@
       </span>
       <div id="unlockError" class="form-error hidden"></div>
       <button type="submit" class="btn btn-primary btn-block">Unlock</button>
+      <button type="button" id="forgotPassBtn" class="btn btn-link btn-block">Forgot passphrase?</button>
     </form>
   </div>
 </div>
@@ -224,8 +231,7 @@
     </div>
     <form id="changePassForm" class="modal-body" autocomplete="off">
       <p class="muted small">
-        This re-encrypts every card with a new key. It can take a moment for a
-        large vault — don't close the tab while it's running.
+        Your recovery code keeps working after this — it isn't tied to your passphrase.
       </p>
       <label class="span-2" style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">
         Current passphrase
@@ -257,6 +263,95 @@
   </div>
 </div>
 
+<!-- ============ REGENERATE RECOVERY CODE MODAL ============ -->
+<div id="regenRecoveryModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Regenerate recovery code</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <form id="regenRecoveryForm" class="modal-body" autocomplete="off">
+      <p class="muted small">Your current recovery code will stop working. Confirm your master passphrase to continue.</p>
+      <label style="display:flex;flex-direction:column;gap:6px;">
+        Current passphrase
+        <span class="password-field-wrap">
+          <input type="password" id="regenRecoveryPass" required autocomplete="current-password" />
+          <button type="button" class="eye-toggle-btn" data-eye-toggle="regenRecoveryPass" tabindex="-1" title="Show passphrase">👁</button>
+        </span>
+      </label>
+      <div id="regenRecoveryError" class="form-error hidden" style="margin-top:10px;"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Regenerate</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ RECOVER VAULT (forgot passphrase) MODAL ============ -->
+<div id="recoverModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Reset passphrase with recovery code</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <form id="recoverCodeForm" class="modal-body" autocomplete="off">
+      <p class="muted small">Enter the recovery code you saved when you set up (or last regenerated) your vault.</p>
+      <label style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;">
+        Recovery code
+        <input type="text" id="recoverCodeInput" required placeholder="XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" />
+      </label>
+      <div id="recoverCodeError" class="form-error hidden"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Verify code</button>
+      </div>
+    </form>
+    <form id="recoverNewPassForm" class="modal-body hidden" autocomplete="off">
+      <p class="muted small">Code verified — your data is intact. Choose a new master passphrase.</p>
+      <span class="password-field-wrap">
+        <input type="password" id="recoverNewPass1" placeholder="New master passphrase" required minlength="6" autocomplete="new-password" />
+        <button type="button" class="eye-toggle-btn" data-eye-toggle="recoverNewPass1" tabindex="-1" title="Show passphrase">👁</button>
+      </span>
+      <span class="password-field-wrap" style="margin-top:10px;display:block;">
+        <input type="password" id="recoverNewPass2" placeholder="Confirm new passphrase" required minlength="6" autocomplete="new-password" />
+        <button type="button" class="eye-toggle-btn" data-eye-toggle="recoverNewPass2" tabindex="-1" title="Show passphrase">👁</button>
+      </span>
+      <div id="recoverNewPassError" class="form-error hidden" style="margin-top:10px;"></div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-primary">Set new passphrase &amp; unlock</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ RECOVERY CODE REVEAL MODAL ============ -->
+<!-- Shown once right after setup, after a one-time migration, and after regenerating
+     the code from Settings. Not closable via the backdrop/✕ — the user must tick the
+     confirm box, so a freshly-generated code is never dismissed by accident. -->
+<div id="recoveryCodeModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Save your recovery code</h2>
+    </div>
+    <div class="modal-body">
+      <p class="muted small">
+        This is the <strong>only</strong> way back into your vault if you forget your master
+        passphrase. It won't be shown again — save it in a password manager or somewhere offline.
+      </p>
+      <div id="recoveryCodeDisplay" class="recovery-code-display"></div>
+      <button type="button" class="btn btn-ghost btn-small" id="recoveryCodeCopyBtn" style="margin-top:8px;">Copy code</button>
+      <label class="recovery-confirm-row">
+        <input type="checkbox" id="recoveryCodeConfirmCheck" />
+        I've saved this recovery code somewhere safe
+      </label>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" id="recoveryCodeContinueBtn" disabled>Continue</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ============ SETTINGS MODAL ============ -->
 <div id="settingsModal" class="modal-backdrop hidden">
   <div class="modal">
@@ -282,6 +377,7 @@
         <h3>Security</h3>
         <div class="settings-row">
           <button id="changePassBtn" class="btn btn-ghost" title="Change master passphrase">Change passphrase</button>
+          <button id="regenRecoveryBtn" class="btn btn-ghost" title="Generate a new recovery code (invalidates the old one)">Regenerate recovery code</button>
         </div>
         <label class="settings-field">
           Lock automatically after being away for
