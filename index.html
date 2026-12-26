@@ -51,16 +51,12 @@
   <header class="topbar">
     <div class="brand">🔒 Vault</div>
     <div class="spacer"></div>
-    <button id="exportBtn" class="btn btn-ghost" title="Export encrypted backup">Export</button>
-    <button id="importBtn" class="btn btn-ghost" title="Import encrypted backup">Import</button>
     <span id="syncStatus" class="sync-status muted small"></span>
-    <button id="drivePullBtn" class="btn btn-ghost" title="Replace this vault with the latest from Google Drive — use this if you've edited the vault on another device and want those changes here">↻ Refresh from Drive</button>
     <div id="driveProfile" class="drive-profile hidden">
       <img id="driveAvatar" class="drive-avatar hidden" alt="" />
       <span id="driveName" class="drive-name"></span>
     </div>
-    <button id="addCardBtn" class="btn btn-primary">+ Add card</button>
-    <button id="changePassBtn" class="btn btn-ghost" title="Change master passphrase">Change passphrase</button>
+    <button id="settingsBtn" class="btn btn-ghost" title="Settings">Settings</button>
     <button id="lockBtn" class="btn btn-ghost" title="Lock vault (stays signed in to Google)">Lock</button>
     <button id="signOutBtn" class="btn btn-ghost" title="Sign out of Google completely">Sign out</button>
   </header>
@@ -72,6 +68,11 @@
     </div>
     <input type="search" id="searchInput" class="search-input" placeholder="Search bank, nickname, holder…" />
     <input type="search" id="docSearchInput" class="search-input hidden" placeholder="Search documents by name…" />
+    <div class="subbar-actions">
+      <button id="addCardBtn" class="btn btn-primary">+ Add card</button>
+      <button type="button" class="btn btn-ghost hidden" id="newFolderBtn">+ New folder</button>
+      <button type="button" class="btn btn-primary hidden" id="uploadDocBtn">+ Upload document</button>
+    </div>
   </div>
 
   <main class="content">
@@ -86,13 +87,7 @@
     </section>
 
     <section id="documentsSection" class="hidden">
-      <div class="docs-toolbar">
-        <div id="docsFolderBar" class="folder-bar"></div>
-        <div class="docs-toolbar-actions">
-          <button type="button" class="btn btn-ghost" id="newFolderBtn">+ New folder</button>
-          <button type="button" class="btn btn-primary" id="uploadDocBtn">+ Upload document</button>
-        </div>
-      </div>
+      <div id="docsFolderBar" class="folder-bar"></div>
       <div id="docsEmptyState" class="empty-state hidden">
         <div class="empty-emoji">📄</div>
         <h2 id="docsEmptyTitle">No documents yet</h2>
@@ -225,6 +220,91 @@
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" data-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Update passphrase</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ============ SETTINGS MODAL ============ -->
+<div id="settingsModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Settings</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body settings-body">
+      <section class="settings-section">
+        <h3>Data</h3>
+        <div class="settings-row">
+          <button id="exportBtn" class="btn btn-ghost" title="Export encrypted backup">Export</button>
+          <button id="importBtn" class="btn btn-ghost" title="Import encrypted backup">Import</button>
+          <button id="drivePullBtn" class="btn btn-ghost" title="Replace this vault with the latest from Google Drive — use this if you've edited the vault on another device and want those changes here">↻ Refresh from Drive</button>
+        </div>
+        <p class="muted small">
+          Changes you make here sync to Drive automatically. "Refresh from Drive" is only
+          needed to pull in changes made on a <em>different</em> device/browser.
+        </p>
+      </section>
+
+      <section class="settings-section">
+        <h3>Security</h3>
+        <div class="settings-row">
+          <button id="changePassBtn" class="btn btn-ghost" title="Change master passphrase">Change passphrase</button>
+        </div>
+        <label class="settings-field">
+          Lock automatically after being away for
+          <select id="settingsAutoLock">
+            <option value="1">1 minute</option>
+            <option value="2">2 minutes</option>
+            <option value="5">5 minutes</option>
+            <option value="10">10 minutes</option>
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+            <option value="60">60 minutes</option>
+          </select>
+        </label>
+        <label class="settings-field">
+          Clear copied card number / CVV after
+          <select id="settingsClipboardClear">
+            <option value="15">15 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60">60 seconds</option>
+            <option value="120">2 minutes</option>
+          </select>
+        </label>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- ============ NEW FOLDER MODAL ============ -->
+<div id="newFolderModal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>New folder</h2>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <form id="newFolderForm" class="modal-body">
+      <p class="muted small">Pick a common type, or type your own name below.</p>
+      <div id="folderPresets" class="preset-chip-row">
+        <button type="button" class="preset-chip" data-preset="Aadhar">🪪 Aadhar</button>
+        <button type="button" class="preset-chip" data-preset="PAN">🧾 PAN</button>
+        <button type="button" class="preset-chip" data-preset="Voter ID">🗳️ Voter ID</button>
+        <button type="button" class="preset-chip" data-preset="Driving Licence">🚗 Driving Licence</button>
+        <button type="button" class="preset-chip" data-preset="Passport">🛂 Passport</button>
+        <button type="button" class="preset-chip" data-preset="LC">📜 LC</button>
+        <button type="button" class="preset-chip" data-preset="Bank Passbook">🏦 Bank Passbook</button>
+        <button type="button" class="preset-chip" data-preset="Signature">✍️ Signature</button>
+        <button type="button" class="preset-chip" data-preset="Photos">🖼️ Photos</button>
+      </div>
+      <label style="display:flex;flex-direction:column;gap:6px;margin:16px 0 4px;">
+        Folder name
+        <input type="text" id="newFolderName" required placeholder="e.g. Aadhar" maxlength="40" />
+      </label>
+      <div id="newFolderError" class="form-error hidden"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Create folder</button>
       </div>
     </form>
   </div>

@@ -227,6 +227,7 @@ async function afterGoogleSignIn() {
     } else {
       showUnlockForm();
     }
+    refreshSyncBaseline(driveAccessToken); // priming the auto-pull baseline is best-effort — don't block sign-in on it
     return;
   }
 
@@ -317,6 +318,7 @@ unlockForm.addEventListener("submit", async (e) => {
 // idle-timeout auto-lock below.
 function lockVault(message) {
   stopIdleTimer();
+  stopAutoPull();
   cryptoKey = null;
   cards = [];
   documents = [];
@@ -328,17 +330,63 @@ function lockVault(message) {
 
 $("#lockBtn").addEventListener("click", () => lockVault());
 
+/* ---------------------- Settings (local to this browser) ---------------------- */
+
+// Preferences only — never synced to Drive, so each device/browser keeps its own.
+const SETTINGS_KEY = "vaultSettings";
+const DEFAULT_SETTINGS = { autoLockMinutes: 10, clipboardClearSeconds: 120 };
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return { ...DEFAULT_SETTINGS, ...parsed };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function saveSettings(settings) {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch (err) {
+    // swallow-reason: settings are a local convenience (private browsing/full
+    // storage can block this) — the app keeps running on the in-memory values.
+    console.warn("Couldn't save settings", err);
+  }
+}
+
+let appSettings = loadSettings();
+
+const settingsModal = $("#settingsModal");
+$("#settingsBtn").addEventListener("click", () => {
+  $("#settingsAutoLock").value = String(appSettings.autoLockMinutes);
+  $("#settingsClipboardClear").value = String(appSettings.clipboardClearSeconds);
+  settingsModal.classList.remove("hidden");
+});
+
+$("#settingsAutoLock").addEventListener("change", (e) => {
+  appSettings.autoLockMinutes = Number(e.target.value);
+  saveSettings(appSettings);
+  resetIdleTimer(); // apply the new duration right away instead of waiting for the next activity
+});
+
+$("#settingsClipboardClear").addEventListener("change", (e) => {
+  appSettings.clipboardClearSeconds = Number(e.target.value);
+  saveSettings(appSettings);
+});
+
 /* ---------------------- Idle auto-lock ---------------------- */
 
-const IDLE_LOCK_MS = 15 * 60 * 1000; // 15 minutes
 const IDLE_ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "scroll", "touchstart"];
 let idleTimer = null;
 
 function resetIdleTimer() {
   clearTimeout(idleTimer);
+  const minutes = appSettings.autoLockMinutes;
   idleTimer = setTimeout(() => {
-    lockVault("Locked after 15 minutes of inactivity — enter your master passphrase to continue.");
-  }, IDLE_LOCK_MS);
+    lockVault(`Locked after ${minutes} minute${minutes === 1 ? "" : "s"} of inactivity — enter your master passphrase to continue.`);
+  }, minutes * 60 * 1000);
 }
 
 function startIdleTimer() {
@@ -469,6 +517,7 @@ function showApp() {
   renderFolderBar();
   renderDocuments();
   startIdleTimer();
+  startAutoPull();
 }
 
 /* ---------------------- Tab switching (Cards / Documents) ---------------------- */
@@ -481,6 +530,9 @@ function switchTab(which) {
   $("#documentsSection").classList.toggle("hidden", isCards);
   $("#searchInput").classList.toggle("hidden", !isCards);
   $("#docSearchInput").classList.toggle("hidden", isCards);
+  $("#addCardBtn").classList.toggle("hidden", !isCards);
+  $("#newFolderBtn").classList.toggle("hidden", isCards);
+  $("#uploadDocBtn").classList.toggle("hidden", isCards);
 }
 $("#tabCardsBtn").addEventListener("click", () => switchTab("cards"));
 $("#tabDocsBtn").addEventListener("click", () => switchTab("docs"));
@@ -999,6 +1051,17 @@ cardForm.addEventListener("submit", async (e) => {
       return;
     }
 
+    // No duplicate cards: the same card number (already digits-only above)
+    // can't be stored twice. Excludes the card being edited, so re-saving an
+    // existing card without changing its number doesn't trip over itself.
+    const duplicate = cards.find((c) => c.id !== editingId && c.number === cardObj.number);
+    if (duplicate) {
+      const label = duplicate.nickname ? `${duplicate.bank} – ${duplicate.nickname}` : duplicate.bank || "another card";
+      formError.textContent = `This card number is already saved as "${label}". Duplicate cards aren't stored.`;
+      formError.classList.remove("hidden");
+      return;
+    }
+
     saveBtn.disabled = true;
     saveBtn.textContent = "Saving…";
 
@@ -1088,17 +1151,38 @@ $("#revealBtn").addEventListener("click", () => {
   $("#revealBtn").textContent = revealed ? "🙈 Hide" : "👁 Reveal";
 });
 
+// Auto-clears sensitive data copied to the clipboard after the configured delay —
+// but only if the clipboard still holds exactly what was copied, so it never
+// stomps on something the user copied elsewhere in the meantime.
+let clipboardClearTimer = null;
+async function copyToClipboard(text, label) {
+  await navigator.clipboard.writeText(text);
+  toast(`${label} copied`);
+  clearTimeout(clipboardClearTimer);
+  clipboardClearTimer = setTimeout(async () => {
+    try {
+      const current = await navigator.clipboard.readText();
+      if (current === text) {
+        await navigator.clipboard.writeText("");
+      }
+    } catch (err) {
+      // swallow-reason: clipboard read can be denied (permission, lost focus,
+      // another app holds it) — this is best-effort hygiene, nothing for the
+      // user to act on, and the copy itself already succeeded above.
+      console.warn("Couldn't auto-clear the clipboard", err);
+    }
+  }, appSettings.clipboardClearSeconds * 1000);
+}
+
 $("#copyNumberBtn").addEventListener("click", async () => {
   const c = cards.find((x) => x.id === viewingId);
   if (!c) return;
-  await navigator.clipboard.writeText(c.number || "");
-  toast("Card number copied");
+  await copyToClipboard(c.number || "", "Card number");
 });
 $("#copyCvvBtn").addEventListener("click", async () => {
   const c = cards.find((x) => x.id === viewingId);
   if (!c) return;
-  await navigator.clipboard.writeText(c.cvv || "");
-  toast("CVV copied");
+  await copyToClipboard(c.cvv || "", "CVV");
 });
 
 $("#editCardBtn").addEventListener("click", () => {
@@ -1144,7 +1228,34 @@ function formatBytes(bytes) {
   return `${(kb / 1024).toFixed(1)} MB`;
 }
 
-function docIcon(mimeType, name) {
+// Checked against the document's assigned folder name first (an explicit,
+// reliable signal), then its filename — both split into whole words so
+// "pan" never matches inside an unrelated word like "company" or "Japan".
+const DOC_TYPE_ICONS = [
+  { words: ["aadhar", "aadhaar"], icon: "🪪" },
+  { words: ["pan"], icon: "🧾" },
+  { words: ["voter", "voterid"], icon: "🗳️" },
+  { words: ["passport"], icon: "🛂" },
+  { words: ["dl", "license", "licence", "driving"], icon: "🚗" },
+  { words: ["epfo", "pf", "provident"], icon: "🏛️" },
+  { words: ["lc", "certificate", "cert", "certificates"], icon: "📜" },
+  { words: ["bank", "passbook"], icon: "🏦" },
+  { words: ["edu", "education", "marksheet", "degree"], icon: "🎓" },
+  { words: ["sign", "signature"], icon: "✍️" },
+  { words: ["photos", "photo"], icon: "🖼️" },
+];
+
+function detectDocTypeIcon(name, folderName) {
+  const tokens = `${folderName || ""} ${name || ""}`.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  for (const { words, icon } of DOC_TYPE_ICONS) {
+    if (words.some((w) => tokens.includes(w))) return icon;
+  }
+  return null;
+}
+
+function docIcon(mimeType, name, folderName) {
+  const byType = detectDocTypeIcon(name, folderName);
+  if (byType) return byType;
   const ext = (name.split(".").pop() || "").toLowerCase();
   if ((mimeType || "").startsWith("image/")) return "🖼️";
   if (mimeType === "application/pdf" || ext === "pdf") return "📕";
@@ -1258,22 +1369,70 @@ $("#docsFolderBar").addEventListener("click", (e) => {
   }
 });
 
-$("#newFolderBtn").addEventListener("click", async () => {
-  const name = prompt("Folder name:");
-  if (!name || !name.trim()) return;
-  try {
-    const id = crypto.randomUUID();
-    const encrypted = await encryptObj(cryptoKey, { name: name.trim() });
-    await idbPut("folders", { id, ...encrypted });
-    folders.push({ id, name: name.trim() });
-    folders.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+// Case/whitespace-insensitive — "PAN" and "pan " are the same folder, so a
+// mistaken second click on a preset (or a retyped name) reuses it instead of
+// creating a confusing duplicate.
+function findFolderByName(name) {
+  const norm = name.trim().toLowerCase();
+  return folders.find((f) => (f.name || "").trim().toLowerCase() === norm);
+}
+
+async function createFolder(name) {
+  const id = crypto.randomUUID();
+  const encrypted = await encryptObj(cryptoKey, { name });
+  await idbPut("folders", { id, ...encrypted });
+  folders.push({ id, name });
+  folders.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  renderFolderBar();
+  renderDocuments();
+  queueDriveSync();
+  return id;
+}
+
+const newFolderModal = $("#newFolderModal");
+const newFolderForm = $("#newFolderForm");
+const newFolderNameInput = $("#newFolderName");
+const newFolderError = $("#newFolderError");
+
+$("#newFolderBtn").addEventListener("click", () => {
+  newFolderForm.reset();
+  newFolderError.classList.add("hidden");
+  document.querySelectorAll(".preset-chip").forEach((chip) => chip.classList.remove("active"));
+  newFolderModal.classList.remove("hidden");
+  newFolderNameInput.focus();
+});
+
+$("#folderPresets").addEventListener("click", (e) => {
+  const chip = e.target.closest(".preset-chip");
+  if (!chip) return;
+  document.querySelectorAll(".preset-chip").forEach((c) => c.classList.toggle("active", c === chip));
+  newFolderNameInput.value = chip.dataset.preset;
+  newFolderError.classList.add("hidden");
+});
+
+newFolderForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = newFolderNameInput.value.trim();
+  if (!name) return;
+
+  const existing = findFolderByName(name);
+  if (existing) {
+    currentDocFolder = existing.id;
     renderFolderBar();
     renderDocuments();
+    newFolderModal.classList.add("hidden");
+    toast(`Switched to the existing "${existing.name}" folder`);
+    return;
+  }
+
+  try {
+    await createFolder(name);
+    newFolderModal.classList.add("hidden");
     toast("Folder created");
-    queueDriveSync();
   } catch (err) {
     console.error("Failed to create folder", err);
-    toast("Couldn't create that folder — try again.");
+    newFolderError.textContent = "Couldn't create that folder — try again.";
+    newFolderError.classList.remove("hidden");
   }
 });
 
@@ -1303,9 +1462,10 @@ function renderDocuments() {
   for (const d of filtered) {
     const tile = document.createElement("div");
     tile.className = "doc-tile";
+    const folderName = folders.find((f) => f.id === docFolderId(d))?.name;
     tile.innerHTML = `
       <div class="doc-tile-top">
-        <div class="doc-icon">${docIcon(d.mimeType, d.name)}</div>
+        <div class="doc-icon">${docIcon(d.mimeType, d.name, folderName)}</div>
         <div class="doc-info">
           <div class="doc-name" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}</div>
           <div class="doc-meta">${formatBytes(d.size)}</div>
@@ -1487,6 +1647,49 @@ async function restoreFromBackupObject(backup) {
   appEl.classList.add("hidden");
   showUnlockForm("Backup restored. Enter its master passphrase to unlock.");
   toast("Backup restored — please unlock");
+}
+
+// Replaces local data with a Drive snapshot WITHOUT forcing a re-lock —
+// unlike restoreFromBackupObject (used by Import and the manual "Refresh
+// from Drive" button), which always re-prompts for the passphrase because it
+// can't assume the backup was encrypted with the same key. This is only safe
+// to do silently in the background when the snapshot verifiably decrypts
+// with the CURRENTLY unlocked key (checked via its own verifier, exactly
+// like unlocking does), i.e. the passphrase hasn't changed on another
+// device. Returns false (and leaves everything untouched) otherwise, so the
+// caller can fall back to prompting the user instead of surprising them with
+// a forced lock screen mid-task.
+async function applyRemoteSnapshotSilently(backup) {
+  if (!isValidBackupObject(backup)) return false;
+  try {
+    const check = await decryptObj(cryptoKey, backup.meta.verifier);
+    if (check.check !== VERIFIER_PLAINTEXT) return false;
+  } catch {
+    return false;
+  }
+
+  await idbClear("meta");
+  await idbClear("cards");
+  await idbClear("documents");
+  await idbClear("folders");
+  await idbPut("meta", backup.meta);
+  for (const rec of backup.cards) {
+    await idbPut("cards", rec);
+  }
+  for (const rec of backup.documents || []) {
+    await idbPut("documents", rec);
+  }
+  for (const rec of backup.folders || []) {
+    await idbPut("folders", rec);
+  }
+
+  await loadCards();
+  await loadDocuments();
+  await loadFolders();
+  renderGrid();
+  renderFolderBar();
+  renderDocuments();
+  return true;
 }
 
 // Adds a scoped export's records (cards-only / documents-only) into the
@@ -1684,17 +1887,21 @@ async function fetchGoogleProfile(token) {
   return res.json(); // { name, given_name, email, picture, ... }
 }
 
-// Signs in (if needed), fetches the profile the first time, and updates the UI.
+// Signs in (if needed) and returns the token right away — the profile is only
+// used for the cosmetic name/avatar badge, so it's fetched in the background
+// instead of delaying whatever the caller actually needs the token for.
 async function ensureGoogleSignedIn() {
   const token = await getDriveToken();
   if (!googleProfile) {
-    try {
-      googleProfile = await fetchGoogleProfile(token);
-    } catch (err) {
-      console.warn("Could not fetch Google profile", err);
-    }
+    fetchGoogleProfile(token)
+      .then((profile) => {
+        googleProfile = profile;
+        renderGoogleProfileUi();
+      })
+      .catch((err) => console.warn("Could not fetch Google profile", err));
+  } else {
+    renderGoogleProfileUi();
   }
-  renderGoogleProfileUi();
   return token;
 }
 
@@ -1706,15 +1913,76 @@ async function driveApiFetch(url, options, token) {
   if (res.status === 401) {
     // token expired/revoked — drop it so the next action re-prompts
     driveAccessToken = null;
-    throw new Error("Your Google session expired — click \"↻ Refresh\" (or the sync status) to sign in again.");
+    const err = new Error("Your Google session expired — click \"↻ Refresh\" (or the sync status) to sign in again.");
+    err.status = 401;
+    throw err;
   }
   if (!res.ok) {
-    throw new Error(`Google Drive request failed (${res.status})`);
+    const err = new Error(`Google Drive request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return res;
 }
 
-async function driveFindFileId(token) {
+// The vault file's Drive id almost never changes once created, so it's cached
+// locally to skip the files.list lookup on every single sign-in/sync. If a
+// request made with a cached id ever 404s (file recreated/removed elsewhere),
+// callers drop the cache and re-resolve it fresh exactly once.
+const DRIVE_FILE_ID_CACHE_KEY = "vaultDriveFileId";
+
+function getCachedDriveFileId() {
+  try {
+    return localStorage.getItem(DRIVE_FILE_ID_CACHE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setCachedDriveFileId(id) {
+  try {
+    if (id) {
+      localStorage.setItem(DRIVE_FILE_ID_CACHE_KEY, id);
+    } else {
+      localStorage.removeItem(DRIVE_FILE_ID_CACHE_KEY);
+    }
+  } catch (err) {
+    // swallow-reason: this cache is a pure speed optimization (private
+    // browsing / full storage can make it unavailable) — every caller still
+    // works correctly by falling back to a fresh Drive lookup.
+    console.warn("Couldn't cache the Drive file id", err);
+  }
+}
+
+// The Drive file's modifiedTime we last synced to (push) or from (pull) — the
+// baseline the background auto-pull check compares against to tell "another
+// device changed this" apart from "we're already looking at the latest".
+const LAST_SYNCED_MODIFIED_KEY = "vaultLastSyncedModifiedTime";
+
+function getLastSyncedModifiedTime() {
+  try {
+    return localStorage.getItem(LAST_SYNCED_MODIFIED_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setLastSyncedModifiedTime(iso) {
+  try {
+    if (iso) {
+      localStorage.setItem(LAST_SYNCED_MODIFIED_KEY, iso);
+    } else {
+      localStorage.removeItem(LAST_SYNCED_MODIFIED_KEY);
+    }
+  } catch (err) {
+    // swallow-reason: this only primes the auto-pull comparison baseline — a
+    // failure here just means the next check may re-fetch a backup it
+    // already has, which is harmless.
+    console.warn("Couldn't record the last-synced Drive timestamp", err);
+  }
+}
+
+async function driveGetFileMeta(token) {
   const q = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and trashed=false`);
   const res = await driveApiFetch(
     `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id,modifiedTime)`,
@@ -1722,37 +1990,82 @@ async function driveFindFileId(token) {
     token
   );
   const data = await res.json();
-  return data.files && data.files[0] ? data.files[0].id : null;
+  return data.files && data.files[0] ? data.files[0] : null;
+}
+
+async function driveFindFileIdFresh(token) {
+  const meta = await driveGetFileMeta(token);
+  const id = meta ? meta.id : null;
+  setCachedDriveFileId(id);
+  return id;
+}
+
+async function driveFindFileId(token) {
+  const cached = getCachedDriveFileId();
+  if (cached) return cached;
+  return driveFindFileIdFresh(token);
+}
+
+// Asks Drive to hand back the saved modifiedTime on every write, so the
+// baseline the auto-pull check compares against stays accurate without a
+// separate metadata round trip after every push.
+async function drivePatchFile(fileId, body, token) {
+  const res = await driveApiFetch(
+    `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media&fields=id,modifiedTime`,
+    { method: "PATCH", headers: { "Content-Type": "application/json" }, body },
+    token
+  );
+  const updated = await res.json();
+  if (updated && updated.modifiedTime) setLastSyncedModifiedTime(updated.modifiedTime);
 }
 
 async function driveUpload(token, backupObj) {
-  const existingId = await driveFindFileId(token);
+  let existingId = await driveFindFileId(token);
   const body = JSON.stringify(backupObj);
   if (existingId) {
-    await driveApiFetch(
-      `https://www.googleapis.com/upload/drive/v3/files/${existingId}?uploadType=media`,
-      { method: "PATCH", headers: { "Content-Type": "application/json" }, body },
-      token
-    );
-  } else {
-    const boundary = "cardvaultboundary";
-    const metadata = { name: DRIVE_FILE_NAME, parents: ["appDataFolder"] };
-    const multipartBody =
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
-      `--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
-    await driveApiFetch(
-      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
-      { method: "POST", headers: { "Content-Type": `multipart/related; boundary=${boundary}` }, body: multipartBody },
-      token
-    );
+    try {
+      await drivePatchFile(existingId, body, token);
+      return;
+    } catch (err) {
+      if (err.status !== 404) throw err;
+      setCachedDriveFileId(null);
+      existingId = await driveFindFileIdFresh(token);
+      if (existingId) {
+        await drivePatchFile(existingId, body, token);
+        return;
+      }
+      // Fall through — the file is genuinely gone, so create a new one below.
+    }
   }
+  const boundary = "cardvaultboundary";
+  const metadata = { name: DRIVE_FILE_NAME, parents: ["appDataFolder"] };
+  const multipartBody =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
+  const createRes = await driveApiFetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime",
+    { method: "POST", headers: { "Content-Type": `multipart/related; boundary=${boundary}` }, body: multipartBody },
+    token
+  );
+  const created = await createRes.json();
+  if (created && created.id) setCachedDriveFileId(created.id);
+  if (created && created.modifiedTime) setLastSyncedModifiedTime(created.modifiedTime);
 }
 
 async function driveDownload(token) {
-  const fileId = await driveFindFileId(token);
+  let fileId = await driveFindFileId(token);
   if (!fileId) return null;
-  const res = await driveApiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {}, token);
-  return res.json();
+  try {
+    const res = await driveApiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {}, token);
+    return res.json();
+  } catch (err) {
+    if (err.status !== 404) throw err;
+    setCachedDriveFileId(null);
+    fileId = await driveFindFileIdFresh(token);
+    if (!fileId) return null;
+    const res = await driveApiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {}, token);
+    return res.json();
+  }
 }
 
 function renderGoogleProfileUi() {
@@ -1814,9 +2127,11 @@ $("#signOutBtn").addEventListener("click", () => {
   // the button look like it did nothing.
   const tokenToRevoke = driveAccessToken;
   stopIdleTimer();
+  stopAutoPull();
   driveAccessToken = null;
   googleProfile = null;
   driveNeedsReconnect = false;
+  setCachedDriveFileId(null); // a different Google account may sign in next
   cryptoKey = null;
   cards = [];
   documents = [];
@@ -1838,10 +2153,24 @@ $("#signOutBtn").addEventListener("click", () => {
   }
 });
 
+// Best-effort: records Drive's current modifiedTime as the sync baseline so
+// the background auto-pull check doesn't immediately re-detect (and
+// re-download) a snapshot we just finished applying.
+async function refreshSyncBaseline(token) {
+  try {
+    const meta = await driveGetFileMeta(token);
+    if (meta && meta.modifiedTime) setLastSyncedModifiedTime(meta.modifiedTime);
+  } catch (err) {
+    console.warn("Couldn't refresh the Drive sync baseline", err);
+  }
+}
+
 async function pullFromDrive(triggerBtn) {
   if (!confirm("This will REPLACE everything currently in this vault with what's stored in Google Drive. Continue?")) {
     return;
   }
+  if (driveSyncBusy) return; // a push or background pull is already in flight
+  driveSyncBusy = true;
   await withButtonBusy(triggerBtn, "Pulling…", async () => {
     try {
       const token = await ensureGoogleSignedIn();
@@ -1851,21 +2180,34 @@ async function pullFromDrive(triggerBtn) {
         return;
       }
       pendingInitialPush = false; // this data came from Drive — no need to echo it straight back
+      driveNeedsRemoteRefresh = false;
       await restoreFromBackupObject(backup);
+      await refreshSyncBaseline(token);
     } catch (err) {
       console.error("Drive restore failed", err);
       toast(err.message || "Restore from Google Drive failed.");
+    } finally {
+      driveSyncBusy = false;
     }
   });
 }
 
 $("#drivePullBtn").addEventListener("click", (e) => pullFromDrive(e.currentTarget));
 
-/* ---------------------- Background auto-sync to Drive ---------------------- */
+/* ---------------------- Background auto-sync to Drive (push) ---------------------- */
 
 const SYNC_DEBOUNCE_MS = 1500;
 let syncDebounceTimer = null;
 let driveNeedsReconnect = false;
+let driveNeedsRemoteRefresh = false; // a newer version exists in Drive but couldn't be applied silently (see below)
+
+// Mutual exclusion between push and pull so they can never race each other:
+// a push in flight means the auto-pull check skips this round rather than
+// downloading a snapshot that's about to be overwritten anyway; conversely
+// a pull marks itself busy so a local edit mid-pull doesn't push half-applied
+// data straight back to Drive.
+let driveSyncBusy = false;
+let localEditsPendingPush = false; // true from the moment an edit is queued until syncToDriveNow actually starts
 
 function setSyncStatus(text) {
   const el = $("#syncStatus");
@@ -1873,6 +2215,9 @@ function setSyncStatus(text) {
 }
 
 async function syncToDriveNow() {
+  if (driveSyncBusy) return; // a pull is applying right now — let it finish first
+  driveSyncBusy = true;
+  localEditsPendingPush = false; // we're about to push whatever's current as of now
   try {
     setSyncStatus("Saving to Drive…");
     const token = await ensureGoogleSignedIn();
@@ -1884,6 +2229,8 @@ async function syncToDriveNow() {
     console.error("Background Drive sync failed", err);
     driveNeedsReconnect = true;
     setSyncStatus("Sync paused — click to reconnect");
+  } finally {
+    driveSyncBusy = false;
   }
 }
 
@@ -1891,6 +2238,7 @@ async function syncToDriveNow() {
 // deleting several documents in a row) doesn't fire a Drive upload per
 // keystroke — only once things settle for a moment.
 function queueDriveSync() {
+  localEditsPendingPush = true;
   clearTimeout(syncDebounceTimer);
   syncDebounceTimer = setTimeout(syncToDriveNow, SYNC_DEBOUNCE_MS);
 }
@@ -1899,8 +2247,82 @@ function queueDriveSync() {
 // the tab was idle) because re-requesting one needs a user gesture — this
 // gives that gesture a place to land instead of leaving sync stuck.
 $("#syncStatus").addEventListener("click", () => {
-  if (driveNeedsReconnect) {
+  if (driveNeedsRemoteRefresh) {
+    driveNeedsRemoteRefresh = false;
+    pullFromDrive($("#syncStatus"));
+  } else if (driveNeedsReconnect) {
     syncToDriveNow();
+  }
+});
+
+/* ---------------------- Background auto-sync from Drive (pull) ---------------------- */
+
+const AUTO_PULL_INTERVAL_MS = 2 * 60 * 1000; // check every 2 minutes while unlocked
+let autoPullTimer = null;
+
+// Runs periodically (and right after unlocking, and whenever the tab becomes
+// visible again) while the vault is open: compares Drive's last-modified
+// time against the last one we synced to/from, and pulls in anything newer —
+// i.e. edited from another device/browser. Entirely async/non-blocking; it
+// never interrupts whatever the user is doing.
+//
+// If the snapshot was encrypted under a different passphrase (changed on
+// another device), it can't be decrypted with the key already unlocked here,
+// so it can't be applied silently — that case surfaces as a click-to-refresh
+// prompt instead of forcing a surprise re-lock mid-task.
+async function checkForRemoteChangesAndPull() {
+  if (driveSyncBusy || localEditsPendingPush || driveNeedsRemoteRefresh) return;
+  if (appEl.classList.contains("hidden")) return; // locked/signed out — nothing to update in place
+  try {
+    const token = await ensureGoogleSignedIn();
+    const meta = await driveGetFileMeta(token);
+    if (!meta || !meta.modifiedTime) return; // nothing in Drive yet
+
+    const lastKnown = getLastSyncedModifiedTime();
+    if (lastKnown && meta.modifiedTime <= lastKnown) return; // nothing new
+
+    driveSyncBusy = true;
+    const backup = await driveDownload(token);
+    if (backup) {
+      const applied = await applyRemoteSnapshotSilently(backup);
+      if (applied) {
+        setLastSyncedModifiedTime(meta.modifiedTime);
+        toast("Vault updated from another device");
+      } else {
+        driveNeedsRemoteRefresh = true;
+        setSyncStatus("Update available — click to refresh");
+      }
+    }
+  } catch (err) {
+    // swallow-reason: a background convenience check that simply retries
+    // next interval — surfacing an error here would be noise for something
+    // the user didn't initiate, and nothing is lost by waiting for the next
+    // cycle (a real auth problem will also surface via the push-side status).
+    console.warn("Background auto-pull check failed", err);
+  } finally {
+    driveSyncBusy = false;
+  }
+}
+
+function startAutoPull() {
+  clearInterval(autoPullTimer);
+  autoPullTimer = setInterval(checkForRemoteChangesAndPull, AUTO_PULL_INTERVAL_MS);
+  // Also check right away — catches a vault that went stale while this
+  // device/browser was locked, signed out, or simply closed.
+  checkForRemoteChangesAndPull();
+}
+
+function stopAutoPull() {
+  clearInterval(autoPullTimer);
+  autoPullTimer = null;
+}
+
+// The interval alone can miss a long stretch where the tab just sat in the
+// background; checking again the moment it's looked at closes that gap
+// without needing a tighter (and more wasteful) polling interval.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    checkForRemoteChangesAndPull();
   }
 });
 

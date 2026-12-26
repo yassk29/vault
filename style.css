@@ -220,6 +220,13 @@ input:focus, select:focus, textarea:focus {
 .search-input { max-width: 320px; }
 .spacer { flex: 1; }
 
+.subbar-actions {
+  display: flex;
+  gap: 10px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .tab-switch {
   display: flex;
   gap: 4px;
@@ -260,27 +267,12 @@ input:focus, select:focus, textarea:focus {
 .empty-emoji { font-size: 3rem; margin-bottom: 8px; }
 
 /* ---------- Documents ---------- */
-.docs-toolbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-.docs-toolbar-actions {
-  display: flex;
-  gap: 10px;
-  flex-shrink: 0;
-  margin-left: auto;
-}
-
 .folder-bar {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
   align-items: center;
-  flex: 1 1 auto;
-  min-width: 0;
+  margin-bottom: 16px;
 }
 .folder-pill {
   border: 1px solid var(--border);
@@ -308,6 +300,21 @@ input:focus, select:focus, textarea:focus {
   border-radius: 999px;
 }
 .folder-delete-btn:hover { background: var(--surface-2); color: var(--danger); }
+
+.preset-chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.preset-chip {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 7px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.preset-chip:hover { border-color: var(--accent); background: var(--surface); }
+.preset-chip.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 
 .doc-folder-select {
   width: 100%;
@@ -419,6 +426,52 @@ input:focus, select:focus, textarea:focus {
   margin-top: 20px;
   padding-top: 16px;
   border-top: 1px solid var(--border);
+}
+
+.settings-body { display: flex; flex-direction: column; gap: 18px; }
+.settings-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  /* Distinct from the buttons/selects inside (var(--surface-2)) so they stand
+     out against the box instead of blending into a single flat gray mass. */
+  background: var(--surface);
+}
+.settings-section h3 {
+  margin: 0 0 12px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+.settings-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+.settings-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  font-size: 0.92rem;
+}
+.settings-field select {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.settings-field select:hover { border-color: var(--accent); }
+.settings-field select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(91, 95, 239, 0.18);
 }
 
 .export-options {
@@ -536,6 +589,5 @@ input:focus, select:focus, textarea:focus {
   .search-input { max-width: 100%; order: 3; flex-basis: 100%; }
   .docs-grid { grid-template-columns: 1fr; }
   .doc-tile { flex-wrap: wrap; }
-  .docs-toolbar { flex-wrap: wrap; }
-  .docs-toolbar-actions { margin-left: 0; flex-basis: 100%; }
+  .subbar-actions { margin-left: 0; order: 4; flex-basis: 100%; }
 }
