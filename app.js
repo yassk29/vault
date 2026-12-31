@@ -20,6 +20,12 @@ const DB_NAME = "cardVaultDB";
 const DB_VERSION = 4;
 const VERIFIER_PLAINTEXT = "card-vault-ok";
 
+// Gated strictly to localhost/127.0.0.1 — on the real deployed site (any other
+// hostname) this is always false, so Google sign-in and the passphrase prompt are
+// never skipped for an actual user. Only speeds up the local edit-reload loop.
+const DEV_MODE = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+const DEV_PASSPHRASE = "dev-only-not-secure";
+
 let db = null;
 let cryptoKey = null; // CryptoKey, held only in memory while unlocked
 let cards = []; // decrypted in-memory list: {id, iv, ...fields}
@@ -318,9 +324,89 @@ $("#recoveryCodeCopyBtn").addEventListener("click", () => {
 
 /* ---------------------- Boot ---------------------- */
 
+// Dev-only convenience: populates a brand-new dev vault with one card per network
+// (plus an unrecognized one), and credentials covering every favicon case, so the
+// dashboard looks real after clearing storage instead of starting empty every time.
+async function seedDevMockData() {
+  const tinyPngDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+  async function addCard(fields) {
+    const id = crypto.randomUUID();
+    const base = {
+      bank: "", nickname: "", holder: "Dev User", number: "", expiry: "", cvv: "123",
+      type: "Credit", network: "", creditLimit: "", frontImage: null, backImage: null,
+    };
+    const enc = await encryptObj(cryptoKey, { ...base, ...fields });
+    await idbPut("cards", { id, ...enc });
+  }
+  await addCard({ bank: "AU", nickname: "CheQ VISA", network: "Visa", number: "4000000000007323", expiry: "09/33" });
+  await addCard({ bank: "AU", nickname: "CheQ Rupay", network: "RuPay", number: "4000000000000959", expiry: "09/33" });
+  await addCard({ bank: "HDFC", nickname: "Swiggy Orange", network: "Mastercard", number: "5111000000008600", expiry: "11/33" });
+  await addCard({ bank: "ICICI", nickname: "Amazon Amex", network: "Amex", number: "340000000003009", expiry: "12/30" });
+  await addCard({ bank: "IDFC", nickname: "Global Discover", network: "Discover", number: "601100000003770", expiry: "09/31", type: "Debit" });
+  await addCard({ bank: "SBI", nickname: "Unrecognized Network", network: "Other", number: "9999888877776666", expiry: "01/30", type: "Debit" });
+
+  async function addCred(fields) {
+    const id = crypto.randomUUID();
+    const base = { name: "", username: "", password: "", website: "", notes: "" };
+    const enc = await encryptObj(cryptoKey, { ...base, ...fields });
+    await idbPut("credentials", { id, ...enc });
+  }
+  await addCred({ name: "GitHub", username: "devuser", password: "Tr0ub4dor&3!", website: "https://github.com" });
+  await addCred({ name: "Home WiFi", password: "SuperSecret#2026" }); // no website — key-icon fallback
+  await addCred({ name: "Broken Favicon Domain", username: "test", password: "abc123!@#", website: "https://this-domain-should-not-exist-xyz123.invalid" }); // favicon load fails — falls back to key icon
+
+  const folderId = crypto.randomUUID();
+  await idbPut("folders", { id: folderId, ...(await encryptObj(cryptoKey, { name: "KYC Documents" })) });
+
+  async function addDoc(fields) {
+    const id = crypto.randomUUID();
+    const base = {
+      name: "", mimeType: "application/octet-stream", size: 24876, dataUrl: tinyPngDataUrl,
+      addedAt: new Date().toISOString(), folderId: null,
+    };
+    const enc = await encryptObj(cryptoKey, { ...base, ...fields });
+    await idbPut("documents", { id, ...enc });
+  }
+  await addDoc({ name: "Aadhaar Card.png", mimeType: "image/png", folderId });
+  await addDoc({ name: "Salary Certificate.pdf", mimeType: "application/pdf", folderId });
+  await addDoc({ name: "Bank Passbook.jpg", mimeType: "image/jpeg" });
+  await addDoc({ name: "Notes.docx", mimeType: "application/msword" });
+  await addDoc({ name: "Expenses.xlsx", mimeType: "application/vnd.ms-excel" });
+
+  await loadCards();
+  await loadDocuments();
+  await loadFolders();
+  await loadCredentials();
+}
+
+// Dev-only convenience: skips the Google sign-in click and auto-fills/submits
+// whichever passphrase form afterGoogleSignIn() lands on, using a fixed local
+// passphrase, so reloading the dev server never requires clicking or typing
+// anything. If a dev vault from an earlier passphrase already exists, the
+// auto-submit just fails with the normal "Wrong passphrase" error and falls
+// back to the real unlock form.
+async function devAutoLogin() {
+  await ensureGoogleSignedIn();
+  await afterGoogleSignIn();
+  if (!setupForm.classList.contains("hidden")) {
+    $("#setupPass1").value = DEV_PASSPHRASE;
+    $("#setupPass2").value = DEV_PASSPHRASE;
+    setupForm.requestSubmit();
+  } else if (!unlockForm.classList.contains("hidden")) {
+    $("#unlockPass").value = DEV_PASSPHRASE;
+    unlockForm.requestSubmit();
+  }
+}
+
 (async function init() {
   db = await openDb();
-  showGoogleGate();
+  if (DEV_MODE) {
+    devAutoLogin();
+  } else {
+    showGoogleGate();
+  }
 })();
 
 // Runs once right after a successful Google sign-in: figures out whether this
@@ -418,6 +504,7 @@ setupForm.addEventListener("submit", async (e) => {
   documents = [];
   folders = [];
   credentials = [];
+  if (DEV_MODE) await seedDevMockData();
   showApp();
   syncToDriveNow(); // first-ever push, so Drive has a copy from the start
   await showRecoveryCodeModal(recoveryCode);
@@ -499,6 +586,8 @@ unlockForm.addEventListener("submit", async (e) => {
       await loadDocuments();
       await loadFolders();
       await loadCredentials();
+      // a dev vault created before seeding existed is still empty — fill it now
+      if (DEV_MODE && !cards.length && !documents.length && !credentials.length) await seedDevMockData();
       showApp();
       if (pendingInitialPush) {
         pendingInitialPush = false;
@@ -1938,13 +2027,18 @@ $("#docsGrid").addEventListener("click", async (e) => {
 
 /* ---------------------- Credentials ---------------------- */
 
-function credIcon(name, website) {
-  const str = `${name || ""} ${website || ""}`.toLowerCase();
-  if (/wi-?fi|wifi|router/.test(str)) return "📶";
-  if (/bank|netbanking/.test(str)) return "🏦";
-  if (/aws|azure|gcp|cloud|server|hosting/.test(str)) return "☁️";
-  if (/mail|gmail|outlook/.test(str)) return "📧";
-  return "🔑";
+// The site's own favicon is a far better icon than any emoji guess — fetched directly
+// from the site itself (not a third-party favicon service), so nothing about which
+// sites are in this vault is leaked to anyone but the sites themselves. Falls back to
+// a plain key icon when there's no website, or the favicon fails to load.
+function credFaviconUrl(website) {
+  if (!website) return null;
+  try {
+    const href = /^https?:\/\//i.test(website) ? website : `https://${website}`;
+    return `${new URL(href).origin}/favicon.ico`;
+  } catch {
+    return null;
+  }
 }
 
 function renderCredentials() {
@@ -1971,9 +2065,13 @@ function renderCredentials() {
   for (const c of filtered) {
     const tile = document.createElement("div");
     tile.className = "cred-tile";
+    const faviconUrl = credFaviconUrl(c.website);
     tile.innerHTML = `
       <div class="cred-tile-top">
-        <div class="cred-icon">${credIcon(c.name, c.website)}</div>
+        <div class="cred-icon">
+          <span class="cred-icon-fallback">🔑</span>
+          ${faviconUrl ? `<img class="cred-icon-img hidden" src="${escapeHtml(faviconUrl)}" alt="" />` : ""}
+        </div>
         <div class="cred-info">
           <div class="cred-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name || "Unnamed")}</div>
           ${c.username ? `<div class="cred-username" title="${escapeHtml(c.username)}">${escapeHtml(c.username)}</div>` : ""}
@@ -1981,6 +2079,14 @@ function renderCredentials() {
         </div>
       </div>
     `;
+    const faviconImg = tile.querySelector(".cred-icon-img");
+    if (faviconImg) {
+      faviconImg.addEventListener("load", () => {
+        faviconImg.classList.remove("hidden");
+        tile.querySelector(".cred-icon-fallback").classList.add("hidden");
+      });
+      faviconImg.addEventListener("error", () => faviconImg.remove());
+    }
     tile.addEventListener("click", () => openCredViewModal(c.id));
     grid.appendChild(tile);
   }
@@ -2102,6 +2208,35 @@ const credViewModal = $("#credViewModal");
 let viewingCredId = null;
 let credRevealed = false;
 
+// Bitwarden-style colorized monospace rendering for a revealed password — digits and
+// symbols each get their own color so easily-confused characters (1/l/I, 0/O) and
+// character-class boundaries are easier to tell apart at a glance.
+function passwordColorizedHtml(password) {
+  let html = "";
+  for (const ch of password) {
+    const escaped = escapeHtml(ch);
+    const cls = /[0-9]/.test(ch) ? "pw-digit" : /[a-zA-Z]/.test(ch) ? "pw-letter" : "pw-symbol";
+    html += `<span class="pw-char ${cls}">${escaped}</span>`;
+  }
+  return html;
+}
+
+function setCredPasswordDisplay(password, revealed) {
+  const el = $("#credViewPassword");
+  if (!password) {
+    el.textContent = "—";
+    el.classList.remove("pw-mono");
+    return;
+  }
+  if (!revealed) {
+    el.textContent = "••••••••";
+    el.classList.remove("pw-mono");
+    return;
+  }
+  el.innerHTML = passwordColorizedHtml(password);
+  el.classList.add("pw-mono");
+}
+
 function openCredViewModal(id) {
   const c = credentials.find((x) => x.id === id);
   if (!c) return;
@@ -2110,7 +2245,7 @@ function openCredViewModal(id) {
 
   $("#credViewName").textContent = c.name || "Unnamed";
   $("#credViewUsername").textContent = c.username || "—";
-  $("#credViewPassword").textContent = c.password ? "••••••••" : "—";
+  setCredPasswordDisplay(c.password, false);
   $("#credRevealBtn").textContent = "👁 Reveal";
 
   if (c.website) {
@@ -2129,7 +2264,7 @@ $("#credRevealBtn").addEventListener("click", () => {
   const c = credentials.find((x) => x.id === viewingCredId);
   if (!c) return;
   credRevealed = !credRevealed;
-  $("#credViewPassword").textContent = credRevealed ? (c.password || "—") : (c.password ? "••••••••" : "—");
+  setCredPasswordDisplay(c.password, credRevealed);
   $("#credRevealBtn").textContent = credRevealed ? "🙈 Hide" : "👁 Reveal";
 });
 
@@ -2488,6 +2623,7 @@ async function fetchGoogleProfile(token) {
 // used for the cosmetic name/avatar badge, so it's fetched in the background
 // instead of delaying whatever the caller actually needs the token for.
 async function ensureGoogleSignedIn() {
+  if (DEV_MODE) return "dev-mode-fake-token"; // never opens the real Google OAuth popup
   const token = await getDriveToken();
   if (!googleProfile) {
     fetchGoogleProfile(token)
@@ -2617,6 +2753,7 @@ async function drivePatchFile(fileId, body, token) {
 }
 
 async function driveUpload(token, backupObj) {
+  if (DEV_MODE) return; // no real token to call the Drive API with
   let existingId = await driveFindFileId(token);
   const body = JSON.stringify(backupObj);
   if (existingId) {
@@ -2650,6 +2787,7 @@ async function driveUpload(token, backupObj) {
 }
 
 async function driveDownload(token) {
+  if (DEV_MODE) return null; // no real token to call the Drive API with
   let fileId = await driveFindFileId(token);
   if (!fileId) return null;
   try {
